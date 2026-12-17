@@ -519,6 +519,23 @@ describe("indexer read-API routes conform to openapi.json", () => {
         new Date().toISOString(),
       );
 
+    // Off-ramp tracker (#772) so the timeline read has history to return.
+    store.offramp.register({
+      anchorDomain: "anchor.example",
+      anchorTxId: "tx-contract",
+      account: "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+      transferServer: "https://anchor.example/sep24",
+      assetCode: "USDC",
+      streamId: "1",
+      nowMs: Date.now(),
+      lifetimeMs: 86_400_000,
+    });
+    store.offramp.recordObservation(
+      { anchorDomain: "anchor.example", anchorTxId: "tx-contract", account: "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7" },
+      "pending_external",
+      { nowMs: Date.now(), nextPollAtMs: Date.now() + 60_000 },
+    );
+
     const wasmDispatcher = new PluginDispatcher(store.wasm, new WasmPluginHost({ timeoutMs: 200 }), {
       redactionEnabled: false,
       onFallback: () => {},
@@ -787,6 +804,30 @@ describe("indexer read-API routes conform to openapi.json", () => {
     const invalid = await request(baseUrl, "/api/audit/export?fromLedger=120&toLedger=100");
     assert.equal(invalid.status, 400);
     assertResponse("getAuditExport", invalid.status, invalid.json);
+  });
+
+  it("GET /api/offramp/trackers and /api/offramp/trackers/:anchorDomain/:anchorTxId", async () => {
+    const list = await request(baseUrl, `/api/offramp/trackers?account=GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7`);
+    assert.equal(list.status, 200);
+    assertResponse("listOfframpTrackers", list.status, list.json);
+    assert.equal(list.json.trackers.length, 1);
+    assert.equal(list.json.trackers[0].status, "pending_external");
+
+    const timeline = await request(
+      baseUrl,
+      `/api/offramp/trackers/anchor.example/tx-contract?account=GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7`,
+    );
+    assert.equal(timeline.status, 200);
+    assertResponse("getOfframpTracker", timeline.status, timeline.json);
+    assert.equal(timeline.json.history.length, 1);
+    assert.equal(timeline.json.history[0].raw_status, "pending_external");
+
+    const missing = await request(
+      baseUrl,
+      `/api/offramp/trackers/anchor.example/nope?account=GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7`,
+    );
+    assert.equal(missing.status, 404);
+    assertResponse("getOfframpTracker", missing.status, missing.json);
   });
 
   it("exercises every documented operation", () => {

@@ -67,6 +67,19 @@ then return the typed result. `StreamPayError.kind` tells you whether the
 failure was `simulation`, `submission`, `inclusion`, `decode`, or `transport`,
 and `error.code` / `error.contract_name` carry the typed `StreamError`.
 
+### Idempotency keys
+
+Every write accepts an optional `idempotency_key=` (auto-generated when
+absent, then available as `client.last_write_idempotency_key` and on errors
+as `error.idempotency_key`). The signed envelope is journaled before it is
+sent, so retrying a timed-out `create_stream`/`withdraw` with the same key
+resumes the identical envelope instead of duplicating it; the same key with
+different arguments raises `IdempotencyConflict`. The default journal is
+in-memory — pass `idempotency_store=FileIdempotencyStore(path)` to survive
+restarts. There is no on-chain registry: see
+[`docs/IDEMPOTENCY.md`](../../docs/IDEMPOTENCY.md) for the guarantee
+boundaries.
+
 ## Events
 
 ```python

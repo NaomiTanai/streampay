@@ -14,7 +14,16 @@ import type { WebhookMetrics, WebhookSlaSnapshot } from "./metrics.js";
  * detector output and never comes from the contract, so it has no schema entry
  * to validate against.
  */
-export const RESERVED_EVENT_NAMES: readonly string[] = ["*", "stream_ping", "anomaly_alert"];
+export const RESERVED_EVENT_NAMES: readonly string[] = [
+  "*",
+  "stream_ping",
+  "anomaly_alert",
+  // Off-ramp status tracking (issue #772): originated by the anchor
+  // poller, never by the contract. See docs/OFFRAMP.md.
+  "offramp_status_changed",
+  "offramp_completed",
+  "offramp_failed",
+];
 
 export type SubscriptionErrorCode =
   | "invalid_url"

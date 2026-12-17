@@ -2,8 +2,9 @@
 
 /**
  * Payroll planning panel (#782 roster, #786 forecast, #796 portfolio,
- * #789 template clone). Computation is the pure lib modules; real data
- * comes from the connected wallet's onchain streams (props from the home
+ * #789 template clone, #781 payroll calendar). Computation is the pure lib
+ * modules; real data comes from the connected wallet's onchain streams
+ * (props from the home
  * page) and fail-closed server reads (`readAssetPreflightAction`,
  * `readApprovedTemplateAction`). Nothing here signs or submits: roster
  * import produces a reviewed diff and a draft run, the saved roster only
@@ -26,6 +27,7 @@ import {
   type ApprovedTemplate, type TemplateDraft,
 } from "@/lib/template-clone";
 import { readApprovedTemplateAction, readAssetPreflightAction } from "@/app/actions";
+import PayrollCalendarPanel from "@/components/PayrollCalendarPanel";
 import type { StreamView } from "@/lib/stream-types";
 
 const ROSTER_PLACEHOLDER =
@@ -40,8 +42,8 @@ function download(name: string, text: string, type: string) {
 }
 
 export default function PayrollPlanningPanel({
-  address, streams,
-}: { address?: string | null; streams?: StreamView[] }) {
+  address, streams, locale,
+}: { address?: string | null; streams?: StreamView[]; locale?: string }) {
   const [input, setInput] = useState("");
   const [format, setFormat] = useState<"csv" | "json">("csv");
   const [sensitiveConfirmed, setSensitiveConfirmed] = useState(false);
@@ -477,6 +479,8 @@ export default function PayrollPlanningPanel({
         )}
         {templateMessage && <p role="status">{templateMessage}</p>}
       </div>
+
+      <PayrollCalendarPanel address={address} roster={stored} now={now} locale={locale} />
     </section>
   );
 }

@@ -14,6 +14,19 @@
         "network": { "enum": ["testnet", "mainnet"] },
         "contract": { "type": "string" },
         "streamIds": { "type": "array", "items": { "type": "string" } },
+        "idempotency": {
+          "type": "object",
+          "description": "Idempotency key + outcome for a write command (issue #821).",
+          "required": ["key", "outcome", "journal"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "outcome": {
+              "enum": ["submitted", "resumed", "replayed", "simulated", "prepared", "nothing-to-claim", "unknown"]
+            },
+            "journal": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
         "hasMore": { "type": "boolean" },
         "transactions": {
           "type": "array",
@@ -66,6 +79,17 @@
             "retryable": { "type": "boolean" },
             "hint": { "type": "string" },
             "machineCode": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "idempotency": {
+          "type": "object",
+          "description": "Idempotency key + outcome for a failed write command (issue #821); outcome is unknown when the write may have landed.",
+          "required": ["key", "outcome", "journal"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "outcome": { "enum": ["unknown"] },
+            "journal": { "type": "string" }
           },
           "additionalProperties": false
         }

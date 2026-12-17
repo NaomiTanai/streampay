@@ -1,5 +1,10 @@
 # Payroll planning: roster, forecast, portfolio, template clones
 
+Payroll calendars (cutoffs, holidays, run scheduling, #781) are documented
+separately in [PAYROLL_CALENDAR.md](./PAYROLL_CALENDAR.md); the calendar panel
+sits in the same payroll planning area and builds its draft runs from the
+roster described below.
+
 Offchain/frontend features for issues #782, #786, #796 and #789. No contract
 code changes (core Wasm budget untouched). Amounts are integer smallest
 units (`bigint`) end to end; multi-asset amounts are never summed into one

@@ -23,7 +23,8 @@
     { "name": "GraphQL" },
     { "name": "Observability" },
     { "name": "API Keys" },
-    { "name": "Audit" }
+    { "name": "Audit" },
+    { "name": "Offramp" }
   ],
   "paths": {
     "/health": {
@@ -616,6 +617,77 @@
             "content": {
               "application/json": {
                 "schema": { "type": "array", "items": { "$ref": "#/components/schemas/WasmFallbackAlert" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/offramp/trackers": {
+      "get": {
+        "operationId": "listOfframpTrackers",
+        "security": [{ "ApiKeyAuth": [] }, { "LegacyBearer": [] }],
+        "x-required-scope": "streams:read",
+        "summary": "Off-ramp status trackers, newest first (issue #772)",
+        "description": "SEP-24 anchor withdrawal trackers registered via POST /api/offramp/trackers (mutating, out of scope here). Status only: no amounts, fees, KYC or bank data is stored or returned. See docs/OFFRAMP.md.",
+        "tags": ["Offramp"],
+        "parameters": [
+          { "name": "account", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "anchor_domain", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+        ],
+        "responses": {
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "200": {
+            "description": "Matching trackers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["trackers"],
+                  "properties": {
+                    "trackers": { "type": "array", "items": { "$ref": "#/components/schemas/OfframpTracker" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/offramp/trackers/{anchorDomain}/{anchorTxId}": {
+      "get": {
+        "operationId": "getOfframpTracker",
+        "security": [{ "ApiKeyAuth": [] }, { "LegacyBearer": [] }],
+        "x-required-scope": "streams:read",
+        "summary": "One off-ramp tracker with its append-only status timeline (issue #772)",
+        "description": "Current normalised + raw SEP-24 status, poll state, and the full history in seq order. The account query parameter is part of the tracker key: two anchors may reuse a transaction id, and one anchor may reuse it across accounts.",
+        "tags": ["Offramp"],
+        "parameters": [
+          { "name": "anchorDomain", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "anchorTxId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "account", "in": "query", "required": true, "schema": { "type": "string", "pattern": "^[GM][A-Z2-7]{55}$" } }
+        ],
+        "responses": {
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "400": {
+            "description": "Invalid anchor domain, transaction id or account.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OfframpErrorResponse" } } }
+          },
+          "404": {
+            "description": "No tracker for that anchor domain + transaction id + account.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OfframpErrorResponse" } } }
+          },
+          "200": {
+            "description": "The tracker and its history.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OfframpTrackerTimeline" }
               }
             }
           }
@@ -1592,6 +1664,183 @@
           "manifest": { "$ref": "#/components/schemas/AuditManifest" },
           "records": { "type": "array", "items": { "$ref": "#/components/schemas/AuditRecord" } }
         }
+      },
+      "OfframpErrorResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code"],
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string" }
+        }
+      },
+      "OfframpTracker": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["anchor_domain", "anchor_tx_id", "account", "transfer_server", "asset_code", "stream_id", "status", "raw_status", "poll_state", "terminal", "last_polled_at", "next_poll_at", "last_observed_at", "last_error", "created_at", "updated_at", "expires_at"],
+        "properties": {
+          "anchor_domain": { "type": "string" },
+          "anchor_tx_id": { "type": "string" },
+          "account": { "type": "string" },
+          "transfer_server": { "type": "string" },
+          "asset_code": { "type": ["string", "null"] },
+          "stream_id": { "type": ["string", "null"] },
+          "status": { "type": "string", "enum": ["incomplete", "awaiting_user_action", "awaiting_user_transfer", "pending_stellar", "pending_anchor", "pending_external", "completed", "refunded", "expired", "failed", "unknown"] },
+          "raw_status": { "type": ["string", "null"], "description": "The anchor's SEP-24 status verbatim; null before the first successful poll." },
+          "poll_state": { "type": "string", "enum": ["polling", "terminal", "stale", "not_found", "awaiting_auth"] },
+          "terminal": { "type": "boolean" },
+          "last_polled_at": { "type": ["string", "null"] },
+          "next_poll_at": { "type": ["string", "null"] },
+          "last_observed_at": { "type": ["string", "null"] },
+          "last_error": { "type": ["string", "null"], "description": "Machine-readable failure class, never an anchor response body." },
+          "created_at": { "type": "string" },
+          "updated_at": { "type": "string" },
+          "expires_at": { "type": "string", "description": "Lifetime cap; polling stops as stale after this instant." }
+        }
+      },
+      "OfframpHistoryEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["seq", "status", "raw_status", "previous_status", "previous_raw_status", "applied", "regressed", "note", "observed_at", "anchor_updated_at"],
+        "properties": {
+          "seq": { "type": "integer" },
+          "status": { "type": "string" },
+          "raw_status": { "type": "string" },
+          "previous_status": { "type": ["string", "null"] },
+          "previous_raw_status": { "type": ["string", "null"] },
+          "applied": { "type": "boolean", "description": "False for recorded-but-not-applied observations (terminal lock, out-of-order, unrecognised over known)." },
+          "regressed": { "type": "boolean" },
+          "note": { "type": ["string", "null"] },
+          "observed_at": { "type": "string" },
+          "anchor_updated_at": { "type": ["string", "null"] }
+        }
+      },
+      "OfframpTrackerTimeline": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                      "anchor_domain",
+                      "anchor_tx_id",
+                      "account",
+                      "transfer_server",
+                      "asset_code",
+                      "stream_id",
+                      "status",
+                      "raw_status",
+                      "poll_state",
+                      "terminal",
+                      "last_polled_at",
+                      "next_poll_at",
+                      "last_observed_at",
+                      "last_error",
+                      "created_at",
+                      "updated_at",
+                      "expires_at",
+                      "history"
+              ],
+              "properties": {
+                      "anchor_domain": {
+                              "type": "string"
+                      },
+                      "anchor_tx_id": {
+                              "type": "string"
+                      },
+                      "account": {
+                              "type": "string"
+                      },
+                      "transfer_server": {
+                              "type": "string"
+                      },
+                      "asset_code": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ]
+                      },
+                      "stream_id": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ]
+                      },
+                      "status": {
+                              "type": "string",
+                              "enum": [
+                                      "incomplete",
+                                      "awaiting_user_action",
+                                      "awaiting_user_transfer",
+                                      "pending_stellar",
+                                      "pending_anchor",
+                                      "pending_external",
+                                      "completed",
+                                      "refunded",
+                                      "expired",
+                                      "failed",
+                                      "unknown"
+                              ]
+                      },
+                      "raw_status": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ],
+                              "description": "The anchor's SEP-24 status verbatim; null before the first successful poll."
+                      },
+                      "poll_state": {
+                              "type": "string",
+                              "enum": [
+                                      "polling",
+                                      "terminal",
+                                      "stale",
+                                      "not_found",
+                                      "awaiting_auth"
+                              ]
+                      },
+                      "terminal": {
+                              "type": "boolean"
+                      },
+                      "last_polled_at": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ]
+                      },
+                      "next_poll_at": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ]
+                      },
+                      "last_observed_at": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ]
+                      },
+                      "last_error": {
+                              "type": [
+                                      "string",
+                                      "null"
+                              ],
+                              "description": "Machine-readable failure class, never an anchor response body."
+                      },
+                      "created_at": {
+                              "type": "string"
+                      },
+                      "updated_at": {
+                              "type": "string"
+                      },
+                      "expires_at": {
+                              "type": "string",
+                              "description": "Lifetime cap; polling stops as stale after this instant."
+                      },
+                      "history": {
+                              "type": "array",
+                              "items": {
+                                      "$ref": "#/components/schemas/OfframpHistoryEntry"
+                              }
+                      }
+              }
       }
     }
   }

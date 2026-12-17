@@ -3,8 +3,10 @@
 //! This crate is generated from [`sdks/spec/streampay.spec.json`] by
 //! `sdks/generator/emit_rust.py`. It exposes the contract's read operations,
 //! their typed arguments and return values, and the canonical contract error
-//! enum. Writes are deliberately out of scope: there is no transaction
-//! building, signing or submission code here.
+//! enum. There is no transaction building, signing or submission code here;
+//! write paths are caller-supplied submitters wrapped by the hand-written
+//! [`idempotency`] executor, which owns the client-side idempotency-key
+//! lifecycle (issue #821) so retries cannot duplicate a write.
 //!
 //! [`ReadClient`] is transport-agnostic. Implement [`ReadTransport`] over a
 //! Soroban RPC `simulateTransaction` call (or over a fixed map in tests), and
@@ -45,6 +47,7 @@ use stellar_xdr::{AccountId, ContractId, Hash, PublicKey, ScAddress, ScError, Sc
 
 pub mod error_taxonomy;
 mod generated;
+pub mod idempotency;
 pub mod subscription;
 pub mod vectors;
 
@@ -53,6 +56,12 @@ pub use error_taxonomy::{
 };
 
 pub use generated::*;
+pub use idempotency::{
+    generate_idempotency_key, idempotency_scope, params_fingerprint, validate_idempotency_key,
+    FileIdempotencyStore, IdempotencyError, IdempotencyRecord, IdempotencyStore,
+    InMemoryIdempotencyStore, RecordState, RetryPolicy, WriteAttempt, WriteError, WriteExecutor,
+    WriteFailure, WriteOutcome, WriteRequest, WriteTransport, DEFAULT_DEDUPE_WINDOW_SECONDS,
+};
 
 /// Simulates one read-only contract invocation and returns the result `ScVal`.
 ///

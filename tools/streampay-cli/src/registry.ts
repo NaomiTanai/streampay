@@ -43,6 +43,9 @@ export const GLOBAL_OPTIONS: readonly OptionSpec[] = [
   { name: "signed-xdr", kind: "file", description: "Submit a ledger-signed transaction XDR file" },
   { name: "profile", kind: "value", description: "Use a named profile from the config file" },
   { name: "config", kind: "file", description: "Config file path (default: platform config dir)" },
+  { name: "idempotency-key", kind: "value", description: "Idempotency key for a write command (auto-generated when absent)" },
+  { name: "idempotency-journal", kind: "file", description: "Idempotency journal path (default: state dir idempotency.json)" },
+  { name: "idempotency-allow-expired", kind: "flag", description: "Reuse an idempotency key past its dedupe window (only after reconciling)" },
   { name: "json", kind: "flag", description: "Emit JSON schema v1" },
   { name: "help", kind: "flag", description: "Show usage" },
 ];

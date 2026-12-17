@@ -64,6 +64,16 @@ from .errors import (
     is_retryable_error,
 )
 from .retry import with_retry
+from .idempotency import (
+    DEFAULT_DEDUPE_WINDOW_SECONDS,
+    FileIdempotencyStore,
+    IdempotencyConflict,
+    IdempotencyKeyExpired,
+    IdempotencyRecord,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
+    generate_idempotency_key,
+)
 from .events import decode_event_xdr, decode_events
 from .pagination import collect_pages
 from .subscription import (
@@ -129,6 +139,14 @@ __all__ = [
     "classify_error",
     "is_retryable_error",
     "with_retry",
+    "DEFAULT_DEDUPE_WINDOW_SECONDS",
+    "FileIdempotencyStore",
+    "IdempotencyConflict",
+    "IdempotencyKeyExpired",
+    "IdempotencyRecord",
+    "IdempotencyStore",
+    "InMemoryIdempotencyStore",
+    "generate_idempotency_key",
     "StreamPayEvent",
     "StreamStatus",
     "StreamToppedUpEvent",

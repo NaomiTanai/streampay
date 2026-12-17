@@ -10,6 +10,29 @@ interface: they are only ever appended to, never renumbered or reused.
 ## [Unreleased]
 
 ### Added
+- Client-side idempotency keys for write paths (#821): Rust and Python SDK
+  writes and `streampay-cli` write commands accept optional idempotency keys
+  (auto-generated when absent), journal the signed envelope before sending so
+  timeout/crash retries resume it byte-for-byte instead of duplicating,
+  replay same key + same parameters, raise a typed conflict for same key +
+  different parameters, and retry only taxonomy-retryable failures with
+  bounded backoff/jitter. CLI gains `--idempotency-key`,
+  `--idempotency-journal`, `--idempotency-allow-expired` and reports
+  `idempotency: {key, outcome, journal}` in `--json` output (schema v1,
+  additive). No on-chain registry; see `docs/IDEMPOTENCY.md`.
+- Payroll calendar with cutoffs, holidays, and run scheduling (#781):
+  off-chain/frontend only, no contract change. Calendars carry frequency
+  (weekly/biweekly/monthly/custom), anchor date, an explicit IANA timezone
+  (cutoffs never follow the browser zone), a business-day submission cutoff,
+  an operator-maintained holiday list, and preceding/following adjustment.
+  The pure period engine (`frontend/lib/payroll-calendar.ts`) computes period
+  bounds, cutoff and pay instants deterministically across DST, month-end
+  clamp, and leap years; automation generates draft runs from the roster at
+  cutoff-minus-lead, reminds before the cutoff, and escalates a missed cutoff
+  without approval. Approved drafts map to one-shot scheduled-intent
+  parameters per period; scheduled-intent behaviour is unchanged. UI in the
+  payroll planning panel with period list and month view. See
+  `docs/PAYROLL_CALENDAR.md`.
 - Reference K-of-N multisig, `contracts/multisig` (`streampay-multisig`) (#50):
   an ed25519 custom account (`__check_auth`) plus an on-chain
   propose / approve / revoke / execute flow with per-function thresholds (e.g.

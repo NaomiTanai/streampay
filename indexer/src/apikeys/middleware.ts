@@ -98,6 +98,12 @@ export function requiredScope(method: string, rawPath: string): ApiKeyScope | nu
   // Signed audit export (#803): operator surface, explicit so it can never
   // drift into a read scope by accident.
   if (path === "/api/audit/export") return "operator:admin";
+  // Off-ramp status tracking (#772): reads are stream-adjacent data;
+  // registering a tracker or supplying a SEP-10 token is an operator act
+  // (the frontend proxy holds the key, end users never see it).
+  if (path === "/api/offramp/trackers" || path.startsWith("/api/offramp/trackers/")) {
+    return method === "GET" ? "streams:read" : "operator:admin";
+  }
   // Operator surfaces (/metrics, /api/ingest/stats, /api/traces/*,
   // /api/anomaly/*, /api/wasm/*) and anything unrecognised.
   return "operator:admin";
@@ -122,6 +128,7 @@ const KNOWN_SEGMENTS: ReadonlySet<string> = new Set([
   "anomaly", "detections", "feedback", "incidents", "promotion", "rules",
   "override", "promote",
   "webhooks", "deliveries", "dlq", "retry", "endpoints", "rotate-secret",
+  "offramp", "trackers", "token",
   "rotations", "test", "quota", "expire", "sla",
 ]);
 

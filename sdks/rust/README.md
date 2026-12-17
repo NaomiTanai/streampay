@@ -4,10 +4,17 @@ Read-only Rust client for the StreamPay Soroban contract, generated from
 [`sdks/spec/streampay.spec.json`](../spec/streampay.spec.json) by the same
 generator that produces the TypeScript client.
 
-**Reads only.** The crate emits the operations the spec marks non-mutating,
-their argument builders and typed result decoders, and the canonical contract
-error enum. There is no signing, submission or write path, and the crate is
-`#![forbid(unsafe_code)]`.
+**Reads only, plus a write executor.** The crate emits the operations the
+spec marks non-mutating, their argument builders and typed result decoders,
+and the canonical contract error enum. There is no signing or submission
+code, and the crate is `#![forbid(unsafe_code)]`. Write paths are
+caller-supplied submitters (`WriteTransport`) wrapped by `WriteExecutor`,
+which owns the client-side idempotency-key lifecycle (issue #821): keys are
+scoped per account/contract, the signed envelope is journaled before sending
+so retries resume it byte-for-byte instead of duplicating, same key +
+different parameters is a typed conflict, and only taxonomy-retryable
+failures are retried with bounded backoff/jitter. There is no on-chain
+registry; see [`docs/IDEMPOTENCY.md`](../../docs/IDEMPOTENCY.md).
 
 ## Generate and test
 

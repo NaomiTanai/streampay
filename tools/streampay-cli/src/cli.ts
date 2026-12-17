@@ -58,6 +58,20 @@ import { durationSecondsFromDays } from "../../../scripts/lib/duration.ts";
 import { dryRun, executeManifest, loadManifest, readCheckpoint, writeCheckpoint } from "./batch-manifest.ts";
 import { diffSurface, exploreSurface, renderTable, type ContractSpec } from "./abi-explorer.ts";
 import {
+  DEFAULT_DEDUPE_WINDOW_MS,
+  defaultJournalPath,
+  IdempotencyError,
+  IdempotencyJournal,
+  generateIdempotencyKey,
+  idempotencyScope,
+  isExpired,
+  isTransientRpcError,
+  paramsFingerprint,
+  validateIdempotencyKey,
+  type JournalBatch,
+  type JournalRecord,
+} from "./idempotency.ts";
+import {
   classifyContractError,
   CLI_EXIT_CODES,
   SYNTHETIC_ERROR_TAXONOMY,
@@ -80,6 +94,8 @@ interface Options {
   positionals: string[];
   /** The profile applied to this invocation, if any. */
   profileName?: string;
+  /** Idempotency key for a write command, once resolved (error reporting). */
+  idempotencyKey?: string;
 }
 
 interface BalanceChange {
@@ -122,6 +138,9 @@ const LEGACY_CATEGORY: Record<string, ErrorCategory> = {
   SIMULATION: "state_conflict",
   RPC: "network",
   TIMEOUT: "unknown",
+  IDEMPOTENCY_CONFLICT: "state_conflict",
+  IDEMPOTENCY_EXPIRED: "state_conflict",
+  IDEMPOTENCY_INVALID_KEY: "validation",
 };
 
 const LEGACY_HINT: Record<string, string> = {
@@ -167,7 +186,13 @@ class CliError extends Error {
     this.category = taxonomy.category;
     this.retryable = taxonomy.retryable;
     this.hint = taxonomy.hint;
-    this.machineCode = taxonomy.machineCode;
+    this.machineCode = code.startsWith("IDEMPOTENCY_")
+      ? `idempotency.${code.slice("IDEMPOTENCY_".length).toLowerCase()}`
+      : taxonomy.machineCode;
+    if (code.startsWith("IDEMPOTENCY_")) {
+      this.hint =
+        "Reuse the key only to retry the identical command, or pass a new --idempotency-key. See docs/IDEMPOTENCY.md.";
+    }
     this.exitCode = CLI_EXIT_CODES[taxonomy.category];
   }
 }
@@ -199,6 +224,14 @@ Global options:
   --key-file <path>       Encrypted signer file (file mode)
   --dry-run               Simulate, report footprint and do not submit
   --signed-xdr <path>     Submit a ledger-signed transaction XDR file
+  --idempotency-key <key> Idempotency key for a write command (auto-generated
+                          when absent and reported in --json output; reuse the
+                          same key to resume/replay instead of duplicating)
+  --idempotency-journal <path>
+                          Journal file (default: $XDG_STATE_HOME/streampay/idempotency.json)
+  --idempotency-allow-expired
+                          Reuse a key past its 24h dedupe window (only after
+                          reconciling that the original write never landed)
   --json                  Emit JSON schema v1
   --profile <name>        Use a named profile (flags override profile settings)
   --config <path>         Config file (default: $XDG_CONFIG_HOME/streampay/config.json,
@@ -385,10 +418,11 @@ function contractCall(contractId: string, method: string, ...args: xdr.ScVal[]):
 
 function decodeEvent(encoded: string): { name: string; data: Record<string, unknown>; topics: unknown[] } | null {
   try {
-    const event = xdr.DiagnosticEvent.fromXDR(encoded, "base64").event();
-    const body = event.body().v0();
-    const topics = body.topics().map((topic) => scValToNative(topic));
-    const data = scValToNative(body.data());
+    // SDK 17 XDR types expose fields, not accessor methods.
+    const event = xdr.DiagnosticEvent.fromXDR(encoded, "base64").event;
+    const body = (event.body as { v0: { topics: xdr.ScVal[]; data: xdr.ScVal } }).v0;
+    const topics = body.topics.map((topic) => scValToNative(topic));
+    const data = scValToNative(body.data);
     if (!data || typeof data !== "object") return null;
     return { name: String(topics[0] ?? ""), data: data as Record<string, unknown>, topics };
   } catch {
@@ -784,9 +818,23 @@ async function prepareBatch(
     throw new CliError(`simulation rejected the operation: ${simulation.error}`, "SIMULATION");
   }
   const transaction = rpc.assembleTransaction(tx, simulation).build();
-  const transactionData = xdr.SorobanTransactionData.fromXDR(simulation.transactionData, "base64");
-  const footprint = transactionData.resources().footprint();
-  const events = simulation.events ?? [];
+  // The pinned SDK parses simulation responses: transactionData arrives as
+  // a SorobanDataBuilder and events as DiagnosticEvent objects, not the raw
+  // base64 strings the JSON report carries. Normalise both.
+  const rawTransactionData: unknown = simulation.transactionData;
+  const transactionData =
+    typeof rawTransactionData === "string"
+      ? xdr.SorobanTransactionData.fromXDR(rawTransactionData, "base64")
+      : (rawTransactionData as { build(): xdr.SorobanTransactionData }).build();
+  // SDK 17 XDR types expose fields, not accessor methods.
+  const footprint = (
+    transactionData as unknown as {
+      resources: { footprint: { readOnly: xdr.LedgerKey[]; readWrite: xdr.LedgerKey[] } };
+    }
+  ).resources.footprint;
+  const events = (simulation.events ?? []).map((event) =>
+    typeof event === "string" ? event : event.toXDR("base64")
+  );
   return {
     transaction,
     unsignedXdr: transaction.toXDR(),
@@ -798,8 +846,8 @@ async function prepareBatch(
         ? String(scValToNative(simulation.result.retval))
         : null,
       footprint: {
-        readOnly: footprint.readOnly().map((entry) => entry.toXDR("base64")),
-        readWrite: footprint.readWrite().map((entry) => entry.toXDR("base64")),
+        readOnly: footprint.readOnly.map((entry) => entry.toXDR("base64")),
+        readWrite: footprint.readWrite.map((entry) => entry.toXDR("base64")),
       },
       eventXdr: events,
       expectedBalances: {
@@ -914,6 +962,149 @@ async function buildOperations(
   throw new CliError(`unknown command: ${options.command}`, "USAGE");
 }
 
+/** Logical parameters fingerprinted for idempotency conflict detection.
+ * Derived values (create start/end times, discovered claim set) are
+ * deliberately excluded: they differ on every invocation, while the
+ * journaled signed envelope is what a resume actually resends. */
+function idempotencyParams(options: Options): Record<string, unknown> {
+  switch (options.command) {
+    case "create":
+      return {
+        token: getOption(options, "token") ?? null,
+        recipient: getOption(options, "recipient") ?? null,
+        deposit: getOption(options, "deposit") ?? null,
+        days: getOption(options, "days") ?? null,
+        cancelable: options.flags.has("--cancelable"),
+      };
+    case "withdraw":
+    case "top-up":
+      return {
+        streamId: getOption(options, "stream-id") ?? null,
+        amount: getOption(options, "amount") ?? null,
+      };
+    case "cancel":
+      return { streamId: getOption(options, "stream-id") ?? null };
+    default:
+      return {};
+  }
+}
+
+function retryBaseMs(): number {
+  const raw = Number(process.env.STREAMPAY_RETRY_BASE_MS ?? "250");
+  return Number.isFinite(raw) && raw >= 0 ? raw : 250;
+}
+
+async function backoff(attempt: number): Promise<void> {
+  const ceiling = Math.min(5_000, retryBaseMs() * 2 ** (attempt - 1));
+  await new Promise((resolve) => setTimeout(resolve, ceiling * Math.random()));
+}
+
+/**
+ * Sends one journaled batch and polls for inclusion. Retries only
+ * taxonomy-retryable failures (transport / rate-limit / TRY_AGAIN_LATER)
+ * and only ever resends the byte-identical signed envelope, so a retry
+ * after a timeout-after-submit cannot duplicate the write. The journal is
+ * updated before the first send (by the caller) and on every transition.
+ */
+async function submitJournalBatch(
+  server: rpc.Server,
+  journal: IdempotencyJournal,
+  record: JournalRecord,
+  batch: JournalBatch,
+  signed: Transaction | ReturnType<typeof TransactionBuilder.fromXDR>
+): Promise<{ hash: string; status: string }> {
+  const touch = () => {
+    record.updatedAt = Date.now();
+    journal.put(record);
+  };
+  let hash = batch.hash;
+  // A resumed batch or an unanswered attempt may already have landed; a
+  // later rejection (e.g. tx_bad_seq) is then ambiguous, not a verdict.
+  let maybeSent = batch.status !== "prepared" || record.attempts > 1;
+  if (batch.status === "prepared" || !hash) {
+    for (let attempt = 1; ; attempt += 1) {
+      let sent: Awaited<ReturnType<typeof server.sendTransaction>>;
+      try {
+        sent = await server.sendTransaction(signed as Transaction);
+      } catch (error) {
+        if (attempt >= 3 || !isTransientRpcError(error)) {
+          // Journal stays `prepared`: rerunning with the same key resumes
+          // this exact envelope.
+          throw new CliError(
+            `transaction submission failed: ${errorMessage(error)}; ` +
+              `rerun with --idempotency-key ${record.key} to resume the identical envelope`,
+            "RPC"
+          );
+        }
+        maybeSent = true;
+        await backoff(attempt);
+        continue;
+      }
+      if (sent.status === "TRY_AGAIN_LATER" && attempt < 3) {
+        await backoff(attempt);
+        continue;
+      }
+      if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+        if (maybeSent && sent.status === "ERROR") {
+          throw new CliError(
+            `submission outcome unknown after an unanswered attempt ` +
+              `(${JSON.stringify(sent.errorResult)}); rerun with ` +
+              `--idempotency-key ${record.key} to resume the identical envelope`,
+            "TIMEOUT"
+          );
+        }
+        record.state = "failed";
+        record.errorCode = "RPC";
+        record.errorMessage = `transaction rejected: ${JSON.stringify(sent.errorResult)}`;
+        touch();
+        throw new CliError(record.errorMessage, "RPC");
+      }
+      hash = sent.hash;
+      batch.hash = hash;
+      batch.status = "submitted";
+      record.state = "submitted";
+      touch();
+      break;
+    }
+  }
+  const pollIntervalMs = Number(process.env.STREAMPAY_POLL_INTERVAL_MS ?? "1000");
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    let result: Awaited<ReturnType<typeof server.getTransaction>>;
+    try {
+      result = await server.getTransaction(hash!);
+    } catch (error) {
+      // A flaky status read is not a verdict on the transaction.
+      if (isTransientRpcError(error) && attempt < 29) {
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+        continue;
+      }
+      throw new CliError(`could not read transaction status: ${errorMessage(error)}`, "RPC");
+    }
+    if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      batch.status = "succeeded";
+      touch();
+      return { hash: hash!, status: "SUCCESS" };
+    }
+    if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
+      record.state = "failed";
+      record.errorCode = "RPC";
+      record.errorMessage = "transaction failed on-chain";
+      touch();
+      throw new CliError(record.errorMessage, "RPC");
+    }
+    if (attempt === 29) {
+      // Journal stays `submitted`; same-key rerun resumes polling/resend.
+      throw new CliError(
+        `timed out waiting for transaction inclusion; rerun with ` +
+          `--idempotency-key ${record.key} to resume without duplicating`,
+        "TIMEOUT"
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+  throw new CliError("timed out waiting for transaction inclusion", "TIMEOUT");
+}
+
 async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<string, unknown>; exitCode: number }> {
   if (options.command === "help") {
     return { value: { schemaVersion: 1, ok: true, help: usage() }, exitCode: 0 };
@@ -979,7 +1170,132 @@ async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<s
   if (signer.keypair && source !== signer.keypair.publicKey()) {
     throw new CliError("--source must match the selected signing key", "SIGNER");
   }
-  const server = new rpc.Server(network.rpcUrl);
+  const server = createServer(network.rpcUrl);
+  const signedXdrPath = getOption(options, "signed-xdr");
+  const isLedgerHandoff = signerMode === "ledger";
+  if (signedXdrPath && !isLedgerHandoff) {
+    throw new CliError("--signed-xdr requires --signer ledger", "USAGE");
+  }
+  const prepareOnly = options.dryRun || (isLedgerHandoff && !signedXdrPath);
+
+  // Idempotency (issue #821): resolve the key before any RPC write path so
+  // a same-key rerun can replay/resume from the journal instead of
+  // rebuilding (and potentially duplicating) the transaction.
+  let idempotencyKey: string;
+  try {
+    idempotencyKey = validateIdempotencyKey(
+      getOption(options, "idempotency-key") ?? generateIdempotencyKey()
+    );
+  } catch (error) {
+    if (error instanceof IdempotencyError) throw new CliError(error.message, error.code);
+    throw error;
+  }
+  options.idempotencyKey = idempotencyKey;
+  const journal = new IdempotencyJournal(
+    getOption(options, "idempotency-journal") ?? defaultJournalPath()
+  );
+  const scope = idempotencyScope(network.passphrase, contractId, source);
+  const fingerprint = paramsFingerprint(options.command, idempotencyParams(options));
+  const idempotencyInfo = (outcome: string) => ({
+    key: idempotencyKey,
+    outcome,
+    journal: journal.path,
+  });
+
+  let record: JournalRecord | undefined;
+  if (!prepareOnly) {
+    record = journal.get(scope, idempotencyKey);
+    if (record) {
+      if (record.fingerprint !== fingerprint || record.command !== options.command) {
+        throw new CliError(
+          `idempotency key ${idempotencyKey} was already used with different ` +
+            `parameters for this account/contract; use a new key for a different operation`,
+          "IDEMPOTENCY_CONFLICT"
+        );
+      }
+      if (isExpired(record, Date.now())) {
+        if (!options.flags.has("--idempotency-allow-expired")) {
+          throw new CliError(
+            `idempotency key ${idempotencyKey} is past its dedupe window; ` +
+              `refusing to reuse it without --idempotency-allow-expired because ` +
+              `the original write may have landed`,
+            "IDEMPOTENCY_EXPIRED"
+          );
+        }
+        journal.delete(scope, idempotencyKey);
+        record = undefined;
+      } else if (record.state === "succeeded" && record.result) {
+        // Same key + same parameters: replay the original outcome.
+        return {
+          value: { ...record.result, idempotency: idempotencyInfo("replayed") },
+          exitCode: 0,
+        };
+      } else if (record.state === "failed") {
+        throw new CliError(
+          record.errorMessage ?? "recorded write failure",
+          record.errorCode ?? "RPC"
+        );
+      }
+    }
+    if (!record) {
+      const now = Date.now();
+      record = {
+        scope,
+        key: idempotencyKey,
+        command: options.command,
+        fingerprint,
+        state: "reserved",
+        batches: [],
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: now + DEFAULT_DEDUPE_WINDOW_MS,
+      };
+      // Claim the key before building/signing anything.
+      journal.put(record);
+    }
+  }
+
+  // Crash/timeout recovery: journaled batches resume byte-for-byte; the
+  // operations are not rebuilt (a rebuild could duplicate the write).
+  if (record && record.batches.length > 0) {
+    const transactionResults: Array<{ hash: string; status: string }> = [];
+    for (const batch of record.batches) {
+      if (batch.status === "succeeded" && batch.hash) {
+        transactionResults.push({ hash: batch.hash, status: "SUCCESS" });
+        continue;
+      }
+      const signed = TransactionBuilder.fromXDR(batch.signedXdr, network.passphrase);
+      transactionResults.push(
+        await submitJournalBatch(server, journal, record, batch, signed)
+      );
+    }
+    const value: Record<string, unknown> = {
+      schemaVersion: 1,
+      ok: true,
+      command: options.command,
+      status: "submitted",
+      network: network.label,
+      contract: contractId,
+      streamIds:
+        options.command === "create" && record.batches[0]?.returnValue
+          ? [record.batches[0].returnValue]
+          : record.batches.flatMap((batch) => batch.streamIds),
+      transactions: transactionResults,
+      batches: record.batches.map((batch) => ({
+        operationCount: TransactionBuilder.fromXDR(batch.signedXdr, network.passphrase)
+          .operations.length,
+        simulation: batch.simulation,
+      })),
+      idempotency: idempotencyInfo("resumed"),
+    };
+    record.state = "succeeded";
+    record.result = value;
+    record.updatedAt = Date.now();
+    journal.put(record);
+    return { value, exitCode: 0 };
+  }
+
   let operations: xdr.Operation[];
   let streamIds: string[];
   let streamTokens = new Map<string, string>();
@@ -996,27 +1312,26 @@ async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<s
   }
 
   if (operations.length === 0) {
-    return {
-      value: {
-        schemaVersion: 1,
-        ok: true,
-        command: options.command,
-        status: "nothing-to-claim",
-        network: network.label,
-        contract: contractId,
-        streamIds,
-        batches: [],
-      },
-      exitCode: 0,
+    const value: Record<string, unknown> = {
+      schemaVersion: 1,
+      ok: true,
+      command: options.command,
+      status: "nothing-to-claim",
+      network: network.label,
+      contract: contractId,
+      streamIds,
+      batches: [],
+      idempotency: idempotencyInfo("nothing-to-claim"),
     };
+    if (record) {
+      record.state = "succeeded";
+      record.result = value;
+      record.updatedAt = Date.now();
+      journal.put(record);
+    }
+    return { value, exitCode: 0 };
   }
 
-  const signedXdrPath = getOption(options, "signed-xdr");
-  const isLedgerHandoff = signerMode === "ledger";
-  if (signedXdrPath && !isLedgerHandoff) {
-    throw new CliError("--signed-xdr requires --signer ledger", "USAGE");
-  }
-  const prepareOnly = options.dryRun || (isLedgerHandoff && !signedXdrPath);
   const operationLimit = isLedgerHandoff && !options.dryRun
     ? MAX_CLAIM_OPERATIONS_PER_TX
     : operations.length;
@@ -1029,6 +1344,9 @@ async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<s
   }
   const hasMore = operations.length > operationLimit;
   if (prepareOnly) {
+    // Dry-run / ledger handoff: report the key but do not journal it — no
+    // write was submitted, so the key is not burned. Pass the same key on
+    // the eventual submitting invocation.
     const batches: PreparedBatch[] = [];
     for (const group of operationGroups) {
       batches.push(await prepareBatch(server, network.passphrase, contractId, source, group.operations, group.streamIds, streamTokens));
@@ -1050,6 +1368,7 @@ async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<s
           operationCount: batch.transaction.operations.length,
           simulation: batch.report,
         })),
+        idempotency: idempotencyInfo(options.dryRun ? "simulated" : "prepared"),
       },
       exitCode: 0,
     };
@@ -1079,51 +1398,48 @@ async function resolveOptionsAndRun(options: Options): Promise<{ value: Record<s
       signed = batch.transaction;
       signed.sign(signer.keypair!);
     }
-    let sent: Awaited<ReturnType<typeof server.sendTransaction>>;
-    try {
-      sent = await server.sendTransaction(signed);
-    } catch (error) {
-      throw new CliError(`transaction submission failed: ${errorMessage(error)}`, "RPC");
-    }
-    if (sent.status === "ERROR") {
-      throw new CliError(`transaction rejected: ${JSON.stringify(sent.errorResult)}`, "RPC");
-    }
-    let finalStatus = sent.status;
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const result = await server.getTransaction(sent.hash);
-      if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-        finalStatus = "SUCCESS";
-        break;
-      }
-      if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
-        throw new CliError("transaction failed on-chain", "RPC");
-      }
-      if (attempt === 29) throw new CliError("timed out waiting for transaction inclusion", "TIMEOUT");
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-    }
-    transactionResults.push({ hash: sent.hash, status: finalStatus });
+    // Journal the signed envelope BEFORE the first send: this ordering is
+    // what makes crash recovery resume this envelope instead of rebuilding.
+    const journalBatch: JournalBatch = {
+      signedXdr: signed.toXDR(),
+      streamIds: group.streamIds,
+      returnValue: batch.report.returnValue,
+      status: "prepared",
+      simulation: batch.report,
+    };
+    record!.batches.push(journalBatch);
+    record!.state = "prepared";
+    record!.attempts += 1;
+    record!.updatedAt = Date.now();
+    journal.put(record!);
+    transactionResults.push(
+      await submitJournalBatch(server, journal, record!, journalBatch, signed)
+    );
   }
 
-  return {
-    value: {
-      schemaVersion: 1,
-      ok: true,
-      command: options.command,
-      status: "submitted",
-      network: network.label,
-      contract: contractId,
-      streamIds: options.command === "create" && batches[0]?.report.returnValue
-        ? [batches[0].report.returnValue]
-        : streamIds,
-      ...(hasMore ? { hasMore: true } : {}),
-      transactions: transactionResults,
-      batches: batches.map((batch) => ({
-        operationCount: batch.transaction.operations.length,
-        simulation: batch.report,
-      })),
-    },
-    exitCode: 0,
+  const value: Record<string, unknown> = {
+    schemaVersion: 1,
+    ok: true,
+    command: options.command,
+    status: "submitted",
+    network: network.label,
+    contract: contractId,
+    streamIds: options.command === "create" && batches[0]?.report.returnValue
+      ? [batches[0].report.returnValue]
+      : streamIds,
+    ...(hasMore ? { hasMore: true } : {}),
+    transactions: transactionResults,
+    batches: batches.map((batch) => ({
+      operationCount: batch.transaction.operations.length,
+      simulation: batch.report,
+    })),
+    idempotency: idempotencyInfo("submitted"),
   };
+  record!.state = "succeeded";
+  record!.result = value;
+  record!.updatedAt = Date.now();
+  journal.put(record!);
+  return { value, exitCode: 0 };
 }
 
 // ── Profiles ──────────────────────────────────────────────────────────────────
@@ -1333,6 +1649,14 @@ function printResult(value: Record<string, unknown>, mode: OutputMode): void {
     return;
   }
   console.log(`StreamPay ${String(value.command)}: ${String(value.status)}`);
+  const idempotency = value.idempotency as
+    | { key: string; outcome: string; journal: string }
+    | undefined;
+  if (idempotency) {
+    console.log(
+      `Idempotency key: ${idempotency.key} (${idempotency.outcome}, journal: ${idempotency.journal})`
+    );
+  }
   for (const batch of (value.batches as Array<Record<string, unknown>> | undefined) ?? []) {
     if (batch.unsignedXdr) console.log(`Unsigned transaction XDR: ${batch.unsignedXdr}`);
     const simulation = batch.simulation as SimulationReport | undefined;
@@ -1410,6 +1734,16 @@ async function main(): Promise<void> {
           hint: failure.hint,
           machineCode: failure.machineCode,
         },
+        ...(options.idempotencyKey
+          ? {
+              idempotency: {
+                key: options.idempotencyKey,
+                outcome: "unknown",
+                journal:
+                  options.values.get("idempotency-journal") ?? defaultJournalPath(),
+              },
+            }
+          : {}),
       }));
     } else {
       console.error(`streampay: ${failure.message}`);

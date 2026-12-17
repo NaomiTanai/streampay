@@ -220,3 +220,20 @@ node scripts/anchor_offramp_demo.js
    - Trustline bootstrap missing (`op_no_trust`)
    - HTTP 429 rate limit backoff and retry handling
    - Geo-fencing & KYC refusal failure scenarios
+
+---
+
+## 7. Not the Same as Path-Payment Claim Routing (#799)
+
+Converting withdrawn funds into a *different on-chain asset* is a separate
+feature from off-ramping to fiat: see
+[Path-payment claim routing](PATH_PAYMENT_CLAIM_ROUTING.md). In short, a
+path payment swaps through the Stellar DEX into an asset the recipient
+chooses, in one user-signed atomic transaction with a recipient-set
+minimum-received / maximum-sent bound — no anchor, no KYC, no custody, and
+failure leaves the funds in the source asset. An anchor off-ramp (this
+recipe) is the regulated fiat exit: SEP-10 authentication, SEP-24/SEP-6
+interactive KYC, and banking-rail settlement. The two compose — a recipient
+may convert on the DEX first and then off-ramp the resulting asset, or
+off-ramp the streamed asset directly — but neither substitutes for the
+other, and neither modifies the StreamPay contracts.

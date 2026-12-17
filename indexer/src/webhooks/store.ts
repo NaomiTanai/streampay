@@ -446,7 +446,7 @@ export class WebhookStore {
      * Contract events are broadcast to every subscriber. An alert about one
      * tenant's traffic is not, so a tenant-scoped fan-out has to say whose.
      */
-    options: { tenantId?: string } = {}
+    options: { tenantId?: string; dedupe?: boolean } = {}
   ): number {
     const endpoints = this.listEndpoints(options.tenantId).filter((ep) => ep.status === "active");
     let queued = 0;
@@ -457,6 +457,18 @@ export class WebhookStore {
         ep.events.includes("*") ||
         ep.events.includes(event.name);
       if (!match) continue;
+
+      // Idempotent fan-out (issue #772): a caller whose event id is
+      // deterministic per transition can ask for at-most-once queueing
+      // per endpoint, so a replayed transition or a downtime catch-up
+      // never delivers the same event twice. Off by default: contract
+      // events keep their historical behaviour.
+      if (options.dedupe) {
+        const existing = this.db
+          .prepare("SELECT id FROM webhook_deliveries WHERE endpoint_id = ? AND event_id = ? LIMIT 1")
+          .get(ep.id, event.id);
+        if (existing) continue;
+      }
 
       const deliveryId = `del_${randomBytes(12).toString("hex")}`;
       this.db

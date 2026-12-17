@@ -39,6 +39,22 @@ always present, so a consumer can branch on it without guessing.
 - `stream_cancelled`: Stream closed with pro-rata split between recipient and sender.
 - `stream_paused` / `stream_resumed`: Stream state toggled.
 - `stream_ping`: Test fire ping emitted from dashboard.
+- `offramp_status_changed` / `offramp_completed` / `offramp_failed`:
+  SEP-24 anchor withdrawal status transitions (issue #772,
+  [OFFRAMP.md](OFFRAMP.md)). Reserved names with no schema entry, because
+  the indexer originates them from anchor polling rather than the
+  contract. Every applied transition emits `offramp_status_changed`;
+  reaching `completed` additionally emits `offramp_completed`, and
+  reaching `failed`/`expired`/`refunded` additionally emits
+  `offramp_failed`. The payload is status-only (`anchor_domain`,
+  `anchor_tx_id`, `account`, `asset_code`, `stream_id`, `status`,
+  `raw_status`, `previous_status`, `previous_raw_status`, `poll_state`,
+  `regressed`, `note`, `seq`, `observed_at`) — no amounts, fees, KYC or
+  bank details. Delivery is exactly once per transition per endpoint:
+  event ids are derived deterministically from the tracker key and
+  history sequence, and queueing dedupes on (endpoint, event id), so
+  redelivery/replay of the same transition never double-fires. Consumers
+  should still dedupe on `event_id`, as with every event type.
 - `anomaly_alert`: Heuristic fraud detection raised or resolved for *your*
   tenant ([#582](https://github.com/Neziahtech/streampay/issues/582),
   [docs/ANOMALY.md](ANOMALY.md)). Reserved name with no schema entry, because

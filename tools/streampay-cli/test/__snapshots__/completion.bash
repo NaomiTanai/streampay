@@ -8,7 +8,7 @@ _streampay() {
   for ((i = 1; i < COMP_CWORD; i++)); do
     w="${COMP_WORDS[i]}"
     case "$w" in
-      --contract|--network|--rpc-url|--passphrase|--signer|--source|--key-file|--secret-env|--password-env|--signed-xdr|--profile|--config|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--out|--unset|--manifest|--confirm|--checkpoint|--spec|--kind|--name|--diff) ((i++)); continue ;;
+      --contract|--network|--rpc-url|--passphrase|--signer|--source|--key-file|--secret-env|--password-env|--signed-xdr|--profile|--config|--idempotency-key|--idempotency-journal|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--out|--unset|--manifest|--confirm|--checkpoint|--spec|--kind|--name|--diff) ((i++)); continue ;;
       -*) continue ;;
     esac
     if [[ -z "$cmd" ]]; then cmd="$w"; elif [[ -z "$sub" ]]; then sub="$w"; fi
@@ -18,11 +18,11 @@ _streampay() {
     --network) COMPREPLY=($(compgen -W "testnet mainnet" -- "$cur")); return 0 ;;
     --signer) COMPREPLY=($(compgen -W "env file ledger" -- "$cur")); return 0 ;;
     --kind) COMPREPLY=($(compgen -W "function error event" -- "$cur")); return 0 ;;
-    --key-file|--signed-xdr|--config|--out|--manifest|--checkpoint|--spec|--diff) COMPREPLY=($(compgen -f -- "$cur")); return 0 ;;
-    --contract|--rpc-url|--passphrase|--source|--secret-env|--password-env|--profile|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--unset|--confirm|--name) return 0 ;;
+    --key-file|--signed-xdr|--config|--idempotency-journal|--out|--manifest|--checkpoint|--spec|--diff) COMPREPLY=($(compgen -f -- "$cur")); return 0 ;;
+    --contract|--rpc-url|--passphrase|--source|--secret-env|--password-env|--profile|--idempotency-key|--token|--recipient|--deposit|--days|--stream-id|--amount|--interval|--unset|--confirm|--name) return 0 ;;
   esac
 
-  opts="--contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --dry-run --signed-xdr --profile --config --json --help"
+  opts="--contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --dry-run --signed-xdr --profile --config --idempotency-key --idempotency-journal --idempotency-allow-expired --json --help"
   case "$cmd" in
     "")
       if [[ "$cur" != -* ]]; then

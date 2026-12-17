@@ -39,7 +39,7 @@ import { useToast } from "@/components/toast";
 export default function Home() {
   const toast = useToast();
   const { address, signTransaction } = useWallet();
-  const { t, formatToken } = useLocale();
+  const { t, formatToken, locale } = useLocale();
   const [streams, setStreams] = useState<StreamView[]>([]);
   const [lookupId, setLookupId] = useState("");
   const [lookupLoading, setLookupLoading] = useState(false);
@@ -323,7 +323,7 @@ export default function Home() {
         }}
       />
 
-      <PayrollPlanningPanel address={address} streams={streams} />
+      <PayrollPlanningPanel address={address} streams={streams} locale={locale} />
 
       <section className="card">
         <h2>{t("home.fetchById")}</h2>

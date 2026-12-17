@@ -17,6 +17,13 @@ checked against the shared conformance vectors in `sdks/vectors` instead.
 Wiring it into these fixtures belongs with deciding which caller migrates
 onto it.
 
+Write-path idempotency semantics (client-generated keys, journaled signed
+envelopes, conflict/expiry rules) are shared by the Rust and Python SDKs and
+the CLI, mirroring the TypeScript submit-retry pipeline; see
+[`IDEMPOTENCY.md`](IDEMPOTENCY.md) for the guarantee boundaries. There is no
+on-chain registry, so parity here is about client behaviour, not contract
+support.
+
 Error classification parity across the TypeScript, Rust, Python, and React
 SDKs and the CLI is covered separately: every contract code and synthetic
 transport error maps to one category/retryable/hint/machineCode in

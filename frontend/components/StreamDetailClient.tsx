@@ -18,7 +18,13 @@ import {
 import type { StreamView } from "@/lib/stream-types";
 import { useWallet } from "@/lib/wallet-context";
 import { formatAmount } from "@/lib/format";
+import {
+  APP_NETWORK_LABEL,
+  PUBLIC_PASSPHRASE,
+  TESTNET_PASSPHRASE,
+} from "@/lib/network";
 import type { AssetMeta } from "@/lib/stellar";
+import PathPaymentClaimPanel from "./PathPaymentClaimPanel";
 import StreamTimeline from "./StreamTimeline";
 
 function fmtUnits(value: bigint, meta?: AssetMeta | null): string {
@@ -44,6 +50,7 @@ export default function StreamDetailClient({
   const [stream, setStream] = useState<StreamView>(initialStream);
   const [live, setLive] = useState<LiveAccrualState>(INITIAL_STATE);
   const [assetMeta, setAssetMeta] = useState<AssetMeta | null>(null);
+  const [sourceIsNativeXlm, setSourceIsNativeXlm] = useState(false);
   const [amount, setAmount] = useState("");
   const [status, setStatus] = useState("");
   const [actionError, setActionError] = useState("");
@@ -54,7 +61,8 @@ export default function StreamDetailClient({
   const { address, signTransaction } = useWallet();
   useEffect(() => {
     let active = true;
-    import("@/lib/stellar").then(({ fetchAssetMeta }) => {
+    import("@/lib/stellar").then(({ fetchAssetMeta, isNativeXlm }) => {
+      if (active) setSourceIsNativeXlm(isNativeXlm(stream.token));
       fetchAssetMeta(stream.token).then((meta) => {
         if (active) setAssetMeta(meta);
       });
@@ -394,6 +402,18 @@ export default function StreamDetailClient({
             </p>
           )}
         </section>
+      )}
+
+      {isRecipient && address && (
+        <PathPaymentClaimPanel
+          address={address}
+          signTransaction={signTransaction}
+          networkPassphrase={
+            APP_NETWORK_LABEL === "public" ? PUBLIC_PASSPHRASE : TESTNET_PASSPHRASE
+          }
+          sourceHint={{ code: assetMeta?.code, native: sourceIsNativeXlm }}
+          suggestedAmountStroops={available}
+        />
       )}
 
       {(isSender || (isRecipient && stream.cancelable)) && isStreaming && (

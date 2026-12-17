@@ -193,6 +193,25 @@ Open a new shell afterwards. Regenerate the script after upgrading the CLI.
 `--dry-run` never submits, regardless of signer mode. `--rpc-url` and
 `--network testnet|mainnet` select the RPC; defaults are Stellar testnet.
 
+## Idempotency keys
+
+Write commands (`create`, `withdraw`, `cancel`, `top-up`, `claim-all`) accept
+`--idempotency-key <key>`; when absent one is auto-generated and reported in
+`--json` output as `idempotency: {key, outcome, journal}`. Each batch's
+signed envelope is journaled (default
+`$XDG_STATE_HOME/streampay/idempotency.json`, override with
+`--idempotency-journal` or `$STREAMPAY_IDEMPOTENCY_JOURNAL`, `0600`
+permissions, never any signing secret) **before** it is sent, so rerunning
+the same command with the same key after a timeout or crash resumes the
+identical envelope instead of duplicating the write; a completed command
+replays its recorded outcome, and the same key with different parameters is
+a conflict (exit 5). Keys are scoped per account/contract/network and expire
+after 24 h, after which reuse requires `--idempotency-allow-expired` (only
+after reconciling). `--dry-run` and ledger prepare report the key without
+journaling it. There is no on-chain registry — see
+[`docs/IDEMPOTENCY.md`](../../docs/IDEMPOTENCY.md) for the guarantee
+boundaries.
+
 ## Scripting Contract
 
 `--json` emits one JSON object per invocation (watch mode emits one object per

@@ -9,7 +9,7 @@ function __streampay_positionals
             continue
         end
         switch $t
-            case --contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --signed-xdr --profile --config --token --recipient --deposit --days --stream-id --amount --interval --out --unset --manifest --confirm --checkpoint --spec --kind --name --diff
+            case --contract --network --rpc-url --passphrase --signer --source --key-file --secret-env --password-env --signed-xdr --profile --config --idempotency-key --idempotency-journal --token --recipient --deposit --days --stream-id --amount --interval --out --unset --manifest --confirm --checkpoint --spec --kind --name --diff
                 set skip 1
             case '-*'
             case '*'
@@ -45,6 +45,9 @@ complete -c streampay -l dry-run -d 'Simulate, report footprint and do not submi
 complete -c streampay -l signed-xdr -r -F -d 'Submit a ledger-signed transaction XDR file'
 complete -c streampay -l profile -x -d 'Use a named profile from the config file'
 complete -c streampay -l config -r -F -d 'Config file path (default: platform config dir)'
+complete -c streampay -l idempotency-key -x -d 'Idempotency key for a write command (auto-generated when absent)'
+complete -c streampay -l idempotency-journal -r -F -d 'Idempotency journal path (default: state dir idempotency.json)'
+complete -c streampay -l idempotency-allow-expired -d 'Reuse an idempotency key past its dedupe window (only after reconciling)'
 complete -c streampay -l json -d 'Emit JSON schema v1'
 complete -c streampay -l help -d 'Show usage'
 

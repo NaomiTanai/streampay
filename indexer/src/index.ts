@@ -51,6 +51,8 @@ import { WebhookKeyRotation } from "./secrets/rotation.js";
 import { registerGraphQLRoutes, type GraphQLHandlerOptions } from "./graphql/index.js";
 import { TimeTravelError, TimeTravelService, type TimeTravelPolicy } from "./history/time-travel.js";
 import { UsageMeter } from "./apikeys/store.js";
+import { registerOfframpRoutes, type OfframpApiConfig } from "./offramp/api.js";
+import { InMemorySep10TokenVault, OfframpPoller } from "./offramp/poller.js";
 import { apiKeyMiddleware, registerApiKeyRoutes, type ApiKeysApiConfig } from "./apikeys/middleware.js";
 import { WasmPluginHost } from "./wasm/host.js";
 import { PluginDispatcher } from "./wasm/dispatcher.js";
@@ -328,7 +330,8 @@ export function createApp(
   anomalyApi?: AnomalyApiConfig,
   analyticsApi?: AnalyticsApiConfig,
   apiKeysApi?: ApiKeysApiConfig,
-  auditExport?: AuditExportConfig
+  auditExport?: AuditExportConfig,
+  offrampApi?: Omit<OfframpApiConfig, "store">
 ): express.Express {
   // Before the upstream transports were added, slots 8–10 held the webhook,
   // anomaly and analytics configs. Recognise those shapes while retaining the
@@ -879,6 +882,17 @@ export function createApp(
   });
 
   app.get("/api/outbox/stats", (_req, res) => res.json(store.outbox.stats()));
+
+  // Off-ramp status tracking (#772). The vault is supplied by run() so the
+  // API and the poller share one in-memory token store; a bare createApp
+  // (tests) gets its own, so registration/reads work without a poller.
+  registerOfframpRoutes(app, {
+    store: store.offramp,
+    vault: offrampApi?.vault ?? new InMemorySep10TokenVault(),
+    lifetimeMs: offrampApi?.lifetimeMs,
+    allowHttpTransferServer: offrampApi?.allowHttpTransferServer,
+    now: offrampApi?.now,
+  });
 
   if (analyticsApi) registerAnalyticsRoutes(app, store.analytics, analyticsApi);
 
@@ -1655,6 +1669,26 @@ export async function run(): Promise<void> {
   const dispatcher = new WebhookDispatcher(store.webhooks, 2000, { metrics: webhookMetrics });
   dispatcher.start();
 
+  // Off-ramp status poller (#772): SEP-10 tokens live only in this vault's
+  // memory — never persisted — so a restart parks auth-bound trackers in
+  // `awaiting_auth` until clients re-supply a token (docs/OFFRAMP.md).
+  const offrampVault = new InMemorySep10TokenVault();
+  const offrampPoller = new OfframpPoller({
+    store: store.offramp,
+    webhooks: store.webhooks,
+    vault: offrampVault,
+    config: {
+      basePollMs: envInt("OFFRAMP_BASE_POLL_MS", 15_000),
+      maxPollMs: envInt("OFFRAMP_MAX_POLL_MS", 15 * 60_000),
+      maxNotFound: envInt("OFFRAMP_MAX_NOT_FOUND", 5),
+      maxConsecutiveFailures: envInt("OFFRAMP_MAX_CONSECUTIVE_FAILURES", 10),
+      batchSize: envInt("OFFRAMP_POLL_BATCH_SIZE", 25),
+    },
+  });
+  if (process.env.OFFRAMP_POLLING_ENABLED !== "0") {
+    offrampPoller.start(envInt("OFFRAMP_POLL_TICK_MS", 5_000));
+  }
+
   // ── Webhook signing-key rotation (issue #615): the sweep retires a previous
   // key once its overlap window has elapsed. Verification already refuses an
   // expired previous key, so a paused or delayed sweep can only keep a key for
@@ -1800,7 +1834,12 @@ export async function run(): Promise<void> {
           defaultHourlyQuota: envInt("INDEXER_API_DEFAULT_HOURLY_QUOTA", 10_000),
         }
       : undefined,
-    auditExport
+    auditExport,
+    {
+      vault: offrampVault,
+      lifetimeMs: envInt("OFFRAMP_LIFETIME_DAYS", 30) * 24 * 60 * 60_000,
+      allowHttpTransferServer: process.env.OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER === "1",
+    }
   );
   if (process.env.INDEXER_API_KEYS_ENABLED === "1" && !process.env.INDEXER_API_ADMIN_TOKEN?.trim()) {
     console.warn(
@@ -1862,6 +1901,7 @@ export async function run(): Promise<void> {
     stopAccepting: () => {
       shuttingDown = true;
       clearInterval(pollTimer);
+      offrampPoller.stop();
       analyticsRefresher.stop();
       server.close();
       // SSE streams never end on their own; without this `close()` would wait forever.
