@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { validateWebhookUrl } from "../webhooks/ssrf.js";
+import { validateWebhookUrl, type DnsLookupFunction } from "../webhooks/ssrf.js";
 import type { WebhookStore } from "../webhooks/store.js";
 import {
   backoffDelayMs,
@@ -9,6 +9,7 @@ import {
 } from "./status.js";
 import {
   OfframpValidationError,
+  validateTransferServer,
   type OfframpKey,
   type OfframpStore,
   type OfframpTracker,
@@ -125,19 +126,48 @@ export class InMemorySep10TokenVault {
     private readonly defaultTtlMs: number = 60 * 60_000,
   ) {}
 
-  /** Store a client-supplied token; returns when it will be dropped. */
-  set(key: OfframpKey, token: string, nowMs: number): number {
+  /**
+   * Validate a client-supplied token without storing it; returns when it
+   * would be dropped. Lets the API check the token before writing
+   * anything, so a rejected registration leaves no token behind.
+   */
+  validate(key: OfframpKey, token: string, nowMs: number): number {
     if (typeof token !== "string" || token.length === 0 || token.length > 8192) {
       throw new OfframpValidationError("sep10_token must be a JWT string");
     }
     if (token.split(".").length !== 3) {
       throw new OfframpValidationError("sep10_token must be a JWT (three dot-separated parts)");
     }
+    // Account binding: a SEP-10 JWT's `sub` is the account it was issued
+    // for. Decoded, not verified (the anchor verifies the signature when
+    // the poller presents it), but a token naming a different account
+    // than the tracker's is refused outright rather than planted on
+    // someone else's tracker. Tokens without a `sub` are left for the
+    // anchor to judge.
+    try {
+      const payload = JSON.parse(
+        Buffer.from(token.split(".")[1], "base64url").toString("utf8"),
+      ) as { sub?: unknown };
+      if (typeof payload.sub === "string" && payload.sub !== "" && payload.sub !== key.account) {
+        throw new OfframpValidationError(
+          "sep10_token was issued for a different account than the tracker",
+        );
+      }
+    } catch (error) {
+      if (error instanceof OfframpValidationError) throw error;
+      // Undecodable payload: no binding to check; expiry handling below
+      // and the anchor's own verification still apply.
+    }
     const claimed = sep10TokenExpiryMs(token);
     if (claimed !== null && claimed <= nowMs) {
       throw new OfframpValidationError("sep10_token is already expired");
     }
-    const expiresAtMs = Math.min(claimed ?? nowMs + this.defaultTtlMs, nowMs + this.maxTtlMs);
+    return Math.min(claimed ?? nowMs + this.defaultTtlMs, nowMs + this.maxTtlMs);
+  }
+
+  /** Store a client-supplied token; returns when it will be dropped. */
+  set(key: OfframpKey, token: string, nowMs: number): number {
+    const expiresAtMs = this.validate(key, token, nowMs);
     this.tokens.set(vaultKey(key), { token, expiresAtMs });
     return expiresAtMs;
   }
@@ -241,6 +271,13 @@ export interface OfframpPollerOptions {
    * mock fetch turn it off; production must not.
    */
   ssrfCheck?: boolean;
+  /** Injectable DNS resolver for the SSRF check (tests). */
+  dnsLookup?: DnsLookupFunction;
+  /**
+   * Mirror of the registration flag: only then may a stored http transfer
+   * server be polled. Private/local targets stay blocked either way.
+   */
+  allowHttpTransferServer?: boolean;
   onError?: (error: unknown, tracker: OfframpTracker) => void;
 }
 
@@ -350,7 +387,23 @@ export class OfframpPoller {
 
     const url = `${tracker.transferServer}/transaction?id=${encodeURIComponent(tracker.anchorTxId)}`;
     if (this.options.ssrfCheck !== false) {
-      const check = await validateWebhookUrl(url);
+      // Re-validate the stored transfer server at poll time, not only at
+      // registration: scheme (https unless the operator's dev flag is
+      // still on), no embedded credentials, host pinned to the anchor
+      // domain, no private/local literal or hostname — then DNS, where
+      // every resolved address must be public. A tracker row written
+      // before these checks (or tampered with) still cannot point the
+      // poller, or the user's token, at an internal address.
+      try {
+        validateTransferServer(tracker.transferServer, tracker.anchorDomain, {
+          allowHttp: this.options.allowHttpTransferServer,
+        });
+      } catch {
+        return this.fail(tracker, nowMs, "ssrf_blocked");
+      }
+      const check = this.options.dnsLookup
+        ? await validateWebhookUrl(url, this.options.dnsLookup)
+        : await validateWebhookUrl(url);
       if (!check.safe) {
         return this.fail(tracker, nowMs, "ssrf_blocked");
       }
@@ -374,6 +427,15 @@ export class OfframpPoller {
       }
     } catch {
       return this.fail(tracker, nowMs, "network_error");
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      // Redirects are never followed (the default fetch is manual, and an
+      // injected fetch gets the same treatment): a Location header could
+      // bounce the poller and the user's SEP-10 token to a host the
+      // transfer-server validation never approved, internal or not. The
+      // SEP-24 endpoint must answer directly.
+      return this.fail(tracker, nowMs, "anchor_redirect_blocked");
     }
 
     if (response.status === 429) {

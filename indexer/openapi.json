@@ -629,7 +629,7 @@
         "security": [{ "ApiKeyAuth": [] }, { "LegacyBearer": [] }],
         "x-required-scope": "streams:read",
         "summary": "Off-ramp status trackers, newest first (issue #772)",
-        "description": "SEP-24 anchor withdrawal trackers registered via POST /api/offramp/trackers (mutating, out of scope here). Status only: no amounts, fees, KYC or bank data is stored or returned. See docs/OFFRAMP.md.",
+        "description": "SEP-24 anchor withdrawal trackers registered via POST /api/offramp/trackers (mutating, out of scope here), scoped to the caller's API-key tenant: other tenants' trackers never list. Status only: no amounts, fees, KYC or bank data is stored or returned. See docs/OFFRAMP.md.",
         "tags": ["Offramp"],
         "parameters": [
           { "name": "account", "in": "query", "required": false, "schema": { "type": "string" } },
@@ -664,7 +664,7 @@
         "security": [{ "ApiKeyAuth": [] }, { "LegacyBearer": [] }],
         "x-required-scope": "streams:read",
         "summary": "One off-ramp tracker with its append-only status timeline (issue #772)",
-        "description": "Current normalised + raw SEP-24 status, poll state, and the full history in seq order. The account query parameter is part of the tracker key: two anchors may reuse a transaction id, and one anchor may reuse it across accounts.",
+        "description": "Current normalised + raw SEP-24 status, poll state, and the full history in seq order. The account query parameter is part of the tracker key: two anchors may reuse a transaction id, and one anchor may reuse it across accounts. Scoped to the caller's API-key tenant: another tenant's tracker reads as 404, the same as a missing one.",
         "tags": ["Offramp"],
         "parameters": [
           { "name": "anchorDomain", "in": "path", "required": true, "schema": { "type": "string" } },
@@ -680,7 +680,7 @@
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OfframpErrorResponse" } } }
           },
           "404": {
-            "description": "No tracker for that anchor domain + transaction id + account.",
+            "description": "No tracker for that anchor domain + transaction id + account owned by the caller's tenant.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OfframpErrorResponse" } } }
           },
           "200": {

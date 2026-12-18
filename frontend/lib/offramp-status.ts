@@ -84,7 +84,9 @@ export function offrampStatusLabel(status: OfframpStatus): string {
  * Honest one-liner for the tracker state, especially the non-happy
  * paths: a stale or auth-parked tracker must not read as "in progress".
  */
-export function offrampPollStateLabel(timeline: OfframpTrackerTimeline): string {
+export function offrampPollStateLabel(
+  timeline: Pick<OfframpTrackerTimeline, "poll_state" | "raw_status">,
+): string {
   switch (timeline.poll_state) {
     case "terminal":
       return "Final status from anchor";
@@ -110,6 +112,67 @@ export function isOfframpTerminal(status: OfframpStatus): boolean {
   );
 }
 
+/** One row of the list endpoint: the timeline minus its history. */
+export type OfframpTrackerSummary = Omit<OfframpTrackerTimeline, "history">;
+
+/**
+ * How often the app re-reads trackers that are still moving. The indexer
+ * polls anchors on its own back-off (15s base); 30s keeps the page fresh
+ * without hammering the read API.
+ */
+export const OFFRAMP_POLL_INTERVAL_MS = 30_000;
+
+/** Trackers shown per wallet; the indexer list endpoint caps at 500. */
+export const OFFRAMP_TRACKER_LIMIT = 20;
+
+function isTrackerSummary(value: unknown): value is OfframpTrackerSummary {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.anchor_domain === "string" &&
+    typeof row.anchor_tx_id === "string" &&
+    typeof row.account === "string" &&
+    typeof row.status === "string" &&
+    typeof row.poll_state === "string"
+  );
+}
+
+/**
+ * List the trackers registered for one account
+ * (`GET /api/offramp/trackers?account=`). Rows for any other account are
+ * dropped rather than rendered: the page only ever shows the connected
+ * wallet's withdrawals, even if the API returns more.
+ */
+export async function fetchOfframpTrackers(
+  indexerBaseUrl: string,
+  account: string,
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<OfframpTrackerSummary[]> {
+  const base = indexerBaseUrl.replace(/\/$/, "");
+  const url =
+    `${base}/api/offramp/trackers?account=${encodeURIComponent(account)}` +
+    `&limit=${OFFRAMP_TRACKER_LIMIT}`;
+  const response = await fetchFn(url, {
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`off-ramp status unavailable (HTTP ${response.status})`);
+  }
+  const body: unknown = await response.json();
+  const trackers =
+    body !== null && typeof body === "object"
+      ? (body as { trackers?: unknown }).trackers
+      : undefined;
+  if (!Array.isArray(trackers)) {
+    throw new Error("off-ramp status unavailable (malformed response)");
+  }
+  return sortOfframpTrackers(
+    trackers.filter(isTrackerSummary).filter((t) => t.account === account),
+  );
+}
+
 /** Fetch one timeline from the indexer read API. */
 export async function fetchOfframpTimeline(
   indexerBaseUrl: string,
@@ -117,14 +180,40 @@ export async function fetchOfframpTimeline(
   anchorTxId: string,
   account: string,
   fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<OfframpTrackerTimeline> {
   const base = indexerBaseUrl.replace(/\/$/, "");
   const url =
     `${base}/api/offramp/trackers/${encodeURIComponent(anchorDomain)}` +
     `/${encodeURIComponent(anchorTxId)}?account=${encodeURIComponent(account)}`;
-  const response = await fetchFn(url, { headers: { Accept: "application/json" } });
+  const response = await fetchFn(url, {
+    headers: { Accept: "application/json" },
+    signal,
+  });
   if (!response.ok) {
     throw new Error(`off-ramp status unavailable (HTTP ${response.status})`);
   }
   return (await response.json()) as OfframpTrackerTimeline;
+}
+
+/** In-flight withdrawals first, then most recently updated. */
+export function sortOfframpTrackers<T extends OfframpTrackerSummary>(
+  trackers: T[],
+): T[] {
+  return [...trackers].sort((a, b) => {
+    if (a.terminal !== b.terminal) return a.terminal ? 1 : -1;
+    return b.updated_at.localeCompare(a.updated_at);
+  });
+}
+
+/**
+ * Only a tracker the indexer is actively polling can change on its own.
+ * Terminal/stale/not-found/awaiting-auth trackers need a person (or a
+ * fresh SEP-10 token) before anything moves, so the page stops polling
+ * and leaves the manual refresh as the way back in.
+ */
+export function shouldPollOfframp(
+  trackers: readonly OfframpTrackerSummary[],
+): boolean {
+  return trackers.some((t) => !t.terminal && t.poll_state === "polling");
 }

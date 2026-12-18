@@ -891,6 +891,10 @@ export function createApp(
     vault: offrampApi?.vault ?? new InMemorySep10TokenVault(),
     lifetimeMs: offrampApi?.lifetimeMs,
     allowHttpTransferServer: offrampApi?.allowHttpTransferServer,
+    dnsLookup: offrampApi?.dnsLookup,
+    // stream_id ownership is verified against the indexer's own stream
+    // parties unless a caller (tests) supplies its own lookup.
+    streamLookup: offrampApi?.streamLookup ?? ((streamId) => store.getStream(streamId)),
     now: offrampApi?.now,
   });
 
@@ -1677,6 +1681,7 @@ export async function run(): Promise<void> {
     store: store.offramp,
     webhooks: store.webhooks,
     vault: offrampVault,
+    allowHttpTransferServer: process.env.OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER === "1",
     config: {
       basePollMs: envInt("OFFRAMP_BASE_POLL_MS", 15_000),
       maxPollMs: envInt("OFFRAMP_MAX_POLL_MS", 15 * 60_000),

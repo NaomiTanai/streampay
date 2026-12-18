@@ -1,5 +1,13 @@
 import type Database from "better-sqlite3";
 import {
+  isDisallowedIpv4,
+  isDisallowedIpv6,
+  parseIpv4,
+  parseIpv6,
+  validateWebhookUrl,
+  type DnsLookupFunction,
+} from "../webhooks/ssrf.js";
+import {
   isRegression,
   isTerminalStatus,
   normaliseSep24Status,
@@ -103,6 +111,39 @@ export class OfframpValidationError extends Error {
   }
 }
 
+/**
+ * The tracker exists but belongs to another tenant (or to a tenant while
+ * the caller presented none). The API maps this to the same 404 as a
+ * missing tracker so existence is not enumerable across tenants.
+ */
+export class OfframpOwnershipError extends Error {
+  readonly code = "not_found";
+  constructor() {
+    super("off-ramp tracker not found");
+    this.name = "OfframpOwnershipError";
+  }
+}
+
+/**
+ * Hostnames that name this machine, the LAN, or a cloud metadata service
+ * rather than a public anchor. Blocked in the anchor domain itself and in
+ * the transfer-server host, before any DNS lookup: `foo.local` and
+ * `foo.internal` are syntactically valid domains, so the domain regex
+ * alone does not keep the poller off the internal network.
+ */
+export function isPrivateHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return (
+    host === "localhost" ||
+    host === "metadata" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".localdomain") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  );
+}
+
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const TX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ACCOUNT_RE = /^[GM][A-Z2-7]{55}$/;
@@ -111,6 +152,11 @@ export function validateOfframpKey(key: OfframpKey): OfframpKey {
   const anchorDomain = key.anchorDomain?.trim().toLowerCase() ?? "";
   if (!DOMAIN_RE.test(anchorDomain)) {
     throw new OfframpValidationError(`anchor_domain '${key.anchorDomain}' is not a hostname`);
+  }
+  if (isPrivateHostname(anchorDomain)) {
+    throw new OfframpValidationError(
+      "anchor_domain must be a public hostname, not a local/internal name",
+    );
   }
   if (!TX_ID_RE.test(key.anchorTxId ?? "")) {
     throw new OfframpValidationError("anchor_tx_id must be 1-128 chars of [A-Za-z0-9._-]");
@@ -126,7 +172,18 @@ export function validateOfframpKey(key: OfframpKey): OfframpKey {
  * supplied, the user's SEP-10 token), so it is pinned to the anchor's own
  * domain: https, no embedded credentials, host equal to the anchor domain
  * or a subdomain of it. `allowHttp` exists for local development anchors
- * only and is off unless an operator explicitly enables it.
+ * only and is off unless an operator explicitly enables it; it relaxes
+ * the scheme only and never the address class — private, loopback,
+ * link-local (including the 169.254.169.254 metadata address), CGNAT,
+ * reserved and multicast targets, IP-literal hosts of any encoding, and
+ * local/internal hostnames are rejected with or without it. A dev anchor
+ * therefore still needs a public hostname (e.g. a tunnel); there is no
+ * flag that points the poller at the internal network.
+ *
+ * This synchronous check covers everything decidable from the URL text.
+ * `assertTransferServerResolvesPublic` adds the DNS half (a public name
+ * resolving to a private address) and runs at registration and before
+ * every poll.
  */
 export function validateTransferServer(
   raw: string,
@@ -150,12 +207,60 @@ export function validateTransferServer(
     throw new OfframpValidationError("transfer_server must not carry a query string or fragment");
   }
   const host = url.hostname.toLowerCase();
+  const bareHost =
+    host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  // IP literals (dotted, decimal/octal/hex, shorthand, IPv6, IPv4-mapped
+  // IPv6) can never be the anchor domain or a subdomain of it; reject
+  // them explicitly so a private/metadata literal is refused for the
+  // right reason even if the pin below ever changes.
+  if (parseIpv4(bareHost) !== null) {
+    throw new OfframpValidationError(
+      isDisallowedIpv4(bareHost)
+        ? "transfer_server must not point at a private, loopback, link-local or reserved address"
+        : "transfer_server host must be the anchor domain or a subdomain of it, not an IP address",
+    );
+  }
+  if (bareHost.includes(":") && parseIpv6(bareHost) !== null) {
+    throw new OfframpValidationError(
+      isDisallowedIpv6(bareHost)
+        ? "transfer_server must not point at a private, loopback, link-local or reserved address"
+        : "transfer_server host must be the anchor domain or a subdomain of it, not an IP address",
+    );
+  }
+  if (isPrivateHostname(host)) {
+    throw new OfframpValidationError(
+      "transfer_server must be a public hostname, not a local/internal name",
+    );
+  }
   if (host !== anchorDomain && !host.endsWith(`.${anchorDomain}`)) {
     throw new OfframpValidationError(
       `transfer_server host '${host}' is not ${anchorDomain} or a subdomain of it`,
     );
   }
   return url.toString().replace(/\/$/, "");
+}
+
+/**
+ * DNS half of the SSRF guard: the transfer-server hostname must resolve,
+ * and every address it resolves to must be public. Reuses the webhook
+ * dispatcher's guard (`validateWebhookUrl`), which rejects any answer in
+ * a private/loopback/link-local/CGNAT/reserved/multicast range, IPv4 or
+ * IPv6 (including IPv4-mapped forms). The resolver is injectable for
+ * tests. Fails closed: an unresolvable host is rejected, not waved
+ * through to fail later at poll time with a token attached.
+ */
+export async function assertTransferServerResolvesPublic(
+  transferServer: string,
+  lookupFn?: DnsLookupFunction,
+): Promise<void> {
+  const check = lookupFn
+    ? await validateWebhookUrl(transferServer, lookupFn)
+    : await validateWebhookUrl(transferServer);
+  if (!check.safe) {
+    throw new OfframpValidationError(
+      "transfer_server host does not resolve to a public address",
+    );
+  }
 }
 
 interface TrackerRow {
@@ -268,6 +373,15 @@ export class OfframpStore {
   register(input: RegisterOfframpInput): { tracker: OfframpTracker; created: boolean } {
     const key = validateOfframpKey(input);
     const existing = this.get(key);
+    // Ownership: re-registering/reviving is a write to an existing
+    // tracker, so only its owning tenant may do it. The empty tenant is
+    // the enforcement-off caller; it owns only trackers created the same
+    // way, and an authenticated tenant likewise cannot claim an unowned
+    // tracker. Enforced here as well as in the API so no caller can
+    // hijack a tracker by skipping the route checks.
+    if (existing && existing.tenantId !== (input.tenantId ?? "")) {
+      throw new OfframpOwnershipError();
+    }
     if (!existing) {
       this.db
         .prepare(
@@ -334,10 +448,19 @@ export class OfframpStore {
     return row ? toTracker(row) : undefined;
   }
 
-  list(filter: { account?: string; anchorDomain?: string; limit?: number } = {}): OfframpTracker[] {
+  list(
+    filter: { account?: string; anchorDomain?: string; tenantId?: string; limit?: number } = {},
+  ): OfframpTracker[] {
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), 500);
     const clauses: string[] = [];
     const params: unknown[] = [];
+    // Tenant scoping is in the query, not a post-filter: a caller only
+    // ever lists its own tenant's trackers (the API always passes the
+    // caller's tenant, "" when enforcement is off).
+    if (filter.tenantId !== undefined) {
+      clauses.push("tenant_id = ?");
+      params.push(filter.tenantId);
+    }
     if (filter.account) {
       clauses.push("account = ?");
       params.push(filter.account);

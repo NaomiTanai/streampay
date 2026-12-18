@@ -32,6 +32,7 @@ import BatchStreamForm from "@/components/BatchStreamForm";
 import PayrollPlanningPanel from "@/components/PayrollPlanningPanel";
 import StreamList from "@/components/StreamList";
 import TaxLotExport from "@/components/TaxLotExport";
+import OfframpStatusPanel from "@/components/OfframpStatusPanel";
 import WalletButton from "@/components/WalletButton";
 import LandingPage from "@/components/landing/LandingPage";
 import { useToast } from "@/components/toast";
@@ -559,6 +560,8 @@ export default function Home() {
           onRefresh={(id) => refresh(id)}
         />
       </section>
+
+      <OfframpStatusPanel address={address} />
     </main>
   );
 }

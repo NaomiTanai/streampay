@@ -20,17 +20,26 @@ import {
   type AnchorFetch,
   type AnchorFetchResponse,
 } from "./poller.js";
-import { validateTransferServer, type OfframpKey } from "./store.js";
+import express from "express";
+import { registerOfframpRoutes } from "./api.js";
+import {
+  validateOfframpKey,
+  validateTransferServer,
+  type OfframpKey,
+} from "./store.js";
 
 const ACCOUNT = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7";
 const ACCOUNT2 = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 const KEY: OfframpKey = { anchorDomain: "anchor.example", anchorTxId: "tx-1", account: ACCOUNT };
 const T0 = 1_700_000_000_000;
 
-function fakeJwt(expSec: number): string {
+function fakeJwt(expSec: number, sub: string = ACCOUNT): string {
   const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  return `${enc({ alg: "none" })}.${enc({ sub: ACCOUNT, exp: expSec })}.signature`;
+  return `${enc({ alg: "none" })}.${enc({ sub, exp: expSec })}.signature`;
 }
+
+/** DNS stub: every hostname resolves to one public address. */
+const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
 
 interface MockAnchor {
   fetchFn: AnchorFetch;
@@ -555,7 +564,15 @@ describe("off-ramp read/registration API (#772)", () => {
     const { createApp } = await import("../index.js");
     const http = await import("node:http");
     const store = new StreamStore(":memory:");
-    const app = createApp(store);
+    // Registration DNS-checks the transfer server; stub the resolver so
+    // anchor.example resolves publicly without real DNS.
+    const app = createApp(
+      store,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined,
+      { vault: new InMemorySep10TokenVault(), dnsLookup: publicDns },
+    );
     const server = http.createServer(app);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as { port: number };
@@ -622,6 +639,451 @@ describe("off-ramp read/registration API (#772)", () => {
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+});
+
+describe("off-ramp ownership (PR #958 review point 2)", () => {
+  /**
+   * API harness with a stub principal: `x-tenant` header stands in for the
+   * API-key middleware setting req.apiKeyPrincipal; no header is the
+   * enforcement-off caller.
+   */
+  async function apiHarness(
+    dnsLookup: typeof publicDns = publicDns,
+  ) {
+    const http = await import("node:http");
+    const store = new StreamStore(":memory:");
+    const vault = new InMemorySep10TokenVault();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      const tenant = req.headers["x-tenant"];
+      if (typeof tenant === "string" && tenant !== "") {
+        req.apiKeyPrincipal = {
+          keyId: `key-${tenant}`,
+          tenantId: tenant,
+          scopes: [],
+          legacy: false,
+          rateLimitPerMinute: null,
+          hourlyQuota: null,
+        };
+      }
+      next();
+    });
+    registerOfframpRoutes(app, {
+      store: store.offramp,
+      vault,
+      dnsLookup,
+      streamLookup: (streamId) =>
+        streamId === "7"
+          ? { sender: ACCOUNT2, recipient: ACCOUNT }
+          : streamId === "8"
+            ? { sender: ACCOUNT2, recipient: ACCOUNT2 }
+            : undefined,
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const call = async (
+      method: string,
+      path: string,
+      options: { tenant?: string; body?: Record<string, unknown> } = {},
+    ) => {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(options.tenant ? { "x-tenant": options.tenant } : {}),
+        },
+        body: options.body ? JSON.stringify(options.body) : undefined,
+      });
+      return { status: res.status, json: (await res.json()) as Record<string, any> };
+    };
+    const registerBody = (txId: string, extra: Record<string, unknown> = {}) => ({
+      anchor_domain: "anchor.example",
+      anchor_tx_id: txId,
+      account: ACCOUNT,
+      transfer_server: "https://anchor.example/sep24",
+      ...extra,
+    });
+    const close = async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    };
+    return { store, vault, call, registerBody, close };
+  }
+
+  it("cross-tenant get/list/token/register-revive are 404; owner is allowed", async () => {
+    const h = await apiHarness();
+    try {
+      const token = fakeJwt(Math.floor(Date.now() / 1000) + 3600);
+      const created = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-own", { sep10_token: token }),
+      });
+      assert.equal(created.status, 201);
+      const key = { anchorDomain: "anchor.example", anchorTxId: "tx-own", account: ACCOUNT };
+      assert.equal(h.store.offramp.get(key)!.tenantId, "tenant-a");
+
+      // Another tenant: every surface reads as not-found / empty.
+      const bGet = await h.call(
+        "GET",
+        `/api/offramp/trackers/anchor.example/tx-own?account=${ACCOUNT}`,
+        { tenant: "tenant-b" },
+      );
+      assert.equal(bGet.status, 404);
+      assert.equal(bGet.json.code, "not_found");
+      const bList = await h.call("GET", `/api/offramp/trackers?account=${ACCOUNT}`, {
+        tenant: "tenant-b",
+      });
+      assert.equal(bList.status, 200);
+      assert.deepEqual(bList.json.trackers, []);
+      const bToken = await h.call(
+        "POST",
+        "/api/offramp/trackers/anchor.example/tx-own/token",
+        {
+          tenant: "tenant-b",
+          body: {
+            account: ACCOUNT,
+            sep10_token: fakeJwt(Math.floor(Date.now() / 1000) + 7200),
+          },
+        },
+      );
+      assert.equal(bToken.status, 404);
+      const bRevive = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-b",
+        body: h.registerBody("tx-own", {
+          transfer_server: "https://api.anchor.example/sep24",
+          sep10_token: fakeJwt(Math.floor(Date.now() / 1000) + 7200),
+        }),
+      });
+      assert.equal(bRevive.status, 404);
+      // The hijack attempts changed nothing: transfer server and the
+      // vaulted token are still the owner's.
+      assert.equal(
+        h.store.offramp.get(key)!.transferServer,
+        "https://anchor.example/sep24",
+      );
+      assert.equal(h.vault.get(key, Date.now()), token);
+
+      // The owner: get, list, token re-supply and revive all work.
+      const aGet = await h.call(
+        "GET",
+        `/api/offramp/trackers/anchor.example/tx-own?account=${ACCOUNT}`,
+        { tenant: "tenant-a" },
+      );
+      assert.equal(aGet.status, 200);
+      const aList = await h.call("GET", "/api/offramp/trackers", { tenant: "tenant-a" });
+      assert.equal(aList.json.trackers.length, 1);
+      const aToken = await h.call(
+        "POST",
+        "/api/offramp/trackers/anchor.example/tx-own/token",
+        { tenant: "tenant-a", body: { account: ACCOUNT, sep10_token: token } },
+      );
+      assert.equal(aToken.status, 200);
+      const aRevive = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-own"),
+      });
+      assert.equal(aRevive.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("enforcement off owns only unowned trackers; a tenant cannot claim one", async () => {
+    const h = await apiHarness();
+    try {
+      const created = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-owned"),
+      });
+      assert.equal(created.status, 201);
+
+      // No principal (enforcement off): the tenant-owned tracker is
+      // invisible and cannot be revived or token-planted.
+      for (const attempt of [
+        await h.call("GET", `/api/offramp/trackers/anchor.example/tx-owned?account=${ACCOUNT}`),
+        await h.call("POST", "/api/offramp/trackers/anchor.example/tx-owned/token", {
+          body: { account: ACCOUNT, sep10_token: fakeJwt(Math.floor(Date.now() / 1000) + 3600) },
+        }),
+        await h.call("POST", "/api/offramp/trackers", { body: h.registerBody("tx-owned") }),
+      ]) {
+        assert.equal(attempt.status, 404);
+      }
+      const anonList = await h.call("GET", "/api/offramp/trackers");
+      assert.deepEqual(anonList.json.trackers, []);
+
+      // Enforcement-off registration still works and is readable the
+      // same way, but an authenticated tenant cannot claim/read it.
+      const anonCreated = await h.call("POST", "/api/offramp/trackers", {
+        body: h.registerBody("tx-anon"),
+      });
+      assert.equal(anonCreated.status, 201);
+      const anonGet = await h.call(
+        "GET",
+        `/api/offramp/trackers/anchor.example/tx-anon?account=${ACCOUNT}`,
+      );
+      assert.equal(anonGet.status, 200);
+      const tenantGet = await h.call(
+        "GET",
+        `/api/offramp/trackers/anchor.example/tx-anon?account=${ACCOUNT}`,
+        { tenant: "tenant-a" },
+      );
+      assert.equal(tenantGet.status, 404);
+      const tenantRevive = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-anon"),
+      });
+      assert.equal(tenantRevive.status, 404);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("stream_id must name an indexed stream the account is a party to", async () => {
+    const h = await apiHarness();
+    try {
+      const ok = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-stream-ok", { stream_id: "7" }),
+      });
+      assert.equal(ok.status, 201);
+      assert.equal(ok.json.stream_id, "7");
+
+      const mismatch = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-stream-bad", { stream_id: "8" }),
+      });
+      assert.equal(mismatch.status, 403);
+      assert.equal(mismatch.json.code, "stream_account_mismatch");
+
+      const unknown = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-stream-unknown", { stream_id: "999" }),
+      });
+      assert.equal(unknown.status, 404);
+      assert.equal(unknown.json.code, "stream_not_found");
+
+      // Refused registrations leave no tracker behind.
+      for (const txId of ["tx-stream-bad", "tx-stream-unknown"]) {
+        assert.equal(
+          h.store.offramp.get({ anchorDomain: "anchor.example", anchorTxId: txId, account: ACCOUNT }),
+          undefined,
+        );
+      }
+
+      // A SEP-10 token issued for a different account is refused.
+      const wrongSub = await h.call("POST", "/api/offramp/trackers", {
+        tenant: "tenant-a",
+        body: h.registerBody("tx-wrong-sub", {
+          sep10_token: fakeJwt(Math.floor(Date.now() / 1000) + 3600, ACCOUNT2),
+        }),
+      });
+      assert.equal(wrongSub.status, 400);
+      assert.equal(h.vault.size, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("registration rejects transfer servers resolving to private addresses", async () => {
+    const cases: Array<[string, typeof publicDns]> = [
+      ["private IPv4", async () => [{ address: "10.0.0.5", family: 4 }]],
+      ["metadata IPv4", async () => [{ address: "169.254.169.254", family: 4 }]],
+      ["loopback IPv6", async () => [{ address: "::1", family: 6 }]],
+      ["unique-local IPv6", async () => [{ address: "fd00::1", family: 6 }]],
+      ["IPv4-mapped private", async () => [{ address: "::ffff:192.168.1.1", family: 6 }]],
+      [
+        "mixed public + private",
+        async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "172.16.0.9", family: 4 },
+        ],
+      ],
+      [
+        "unresolvable",
+        async () => {
+          throw new Error("ENOTFOUND");
+        },
+      ],
+    ];
+    for (const [label, dnsLookup] of cases) {
+      const h = await apiHarness(dnsLookup);
+      try {
+        const res = await h.call("POST", "/api/offramp/trackers", {
+          tenant: "tenant-a",
+          body: h.registerBody("tx-ssrf", {
+            sep10_token: fakeJwt(Math.floor(Date.now() / 1000) + 3600),
+          }),
+        });
+        assert.equal(res.status, 400, label);
+        assert.equal(
+          h.store.offramp.get({
+            anchorDomain: "anchor.example",
+            anchorTxId: "tx-ssrf",
+            account: ACCOUNT,
+          }),
+          undefined,
+          label,
+        );
+        assert.equal(h.vault.size, 0, label);
+      } finally {
+        await h.close();
+      }
+    }
+  });
+});
+
+describe("off-ramp SSRF validation (PR #958 review point 3)", () => {
+  it("anchor domain must be a public hostname", () => {
+    for (const domain of [
+      "foo.local",
+      "foo.internal",
+      "metadata.google.internal",
+      "anchor.localhost",
+      "host.home.arpa",
+      "localhost",
+      "127.0.0.1",
+    ]) {
+      assert.throws(
+        () => validateOfframpKey({ anchorDomain: domain, anchorTxId: "tx-1", account: ACCOUNT }),
+        Error,
+        domain,
+      );
+    }
+  });
+
+  it("transfer server: private/local literals and hostnames blocked in every encoding", () => {
+    const blocked = [
+      "https://127.0.0.1/sep24",
+      "https://127.1/sep24",
+      "https://10.0.0.5/sep24",
+      "https://172.16.0.1/sep24",
+      "https://172.31.255.255/sep24",
+      "https://192.168.1.1/sep24",
+      "https://169.254.169.254/latest/meta-data",
+      "https://100.64.0.1/sep24",
+      "https://0.0.0.0/sep24",
+      "https://224.0.0.1/sep24",
+      "https://240.0.0.1/sep24",
+      "https://255.255.255.255/sep24",
+      "https://2130706433/sep24", // decimal 127.0.0.1
+      "https://0x7f000001/sep24", // hex 127.0.0.1
+      "https://0177.0.0.1/sep24", // octal 127.0.0.1
+      "https://[::1]/sep24",
+      "https://[::]/sep24",
+      "https://[fe80::1]/sep24",
+      "https://[fd00::1]/sep24",
+      "https://[fc00::1]/sep24",
+      "https://[::ffff:127.0.0.1]/sep24",
+      "https://[::ffff:7f00:1]/sep24",
+      "https://[::ffff:169.254.169.254]/sep24",
+      "https://localhost/sep24",
+      "https://api.anchor.local/sep24",
+      "https://api.anchor.internal/sep24",
+      "https://93.184.216.34/sep24", // public IP literal: still not the anchor domain
+      "https://user:pass@anchor.example/sep24",
+      "http://anchor.example/sep24", // non-https without the dev flag
+      "ftp://anchor.example/sep24",
+    ];
+    for (const bad of blocked) {
+      assert.throws(() => validateTransferServer(bad, "anchor.example"), Error, bad);
+    }
+    // allowHttp relaxes the scheme only, never the address class.
+    assert.equal(
+      validateTransferServer("http://anchor.example/sep24", "anchor.example", {
+        allowHttp: true,
+      }),
+      "http://anchor.example/sep24",
+    );
+    for (const bad of [
+      "http://127.0.0.1/sep24",
+      "http://169.254.169.254/sep24",
+      "http://[::1]/sep24",
+      "http://api.anchor.local/sep24",
+    ]) {
+      assert.throws(
+        () => validateTransferServer(bad, "anchor.example", { allowHttp: true }),
+        Error,
+        bad,
+      );
+    }
+  });
+
+  it("poller re-checks DNS/scheme before fetching and never follows redirects", async () => {
+    const makePoller = (
+      store: StreamStore,
+      anchor: MockAnchor,
+      extra: Record<string, unknown> = {},
+    ) =>
+      new OfframpPoller({
+        store: store.offramp,
+        webhooks: store.webhooks,
+        vault: new InMemorySep10TokenVault(),
+        fetchFn: anchor.fetchFn,
+        random: () => 0.5,
+        config: { basePollMs: 1_000 },
+        ...extra,
+      });
+
+    // DNS now resolves private (rebinding): no fetch, ssrf_blocked.
+    {
+      const { store, anchor, register } = harness();
+      register();
+      const poller = makePoller(store, anchor, {
+        dnsLookup: async () => [{ address: "192.168.0.10", family: 4 }],
+      });
+      await poller.tick(T0);
+      assert.equal(anchor.calls.length, 0);
+      assert.equal(store.offramp.get(KEY)!.lastError, "ssrf_blocked");
+      store.close();
+    }
+
+    // Stored http transfer server with the dev flag off: no fetch.
+    {
+      const { store, anchor } = harness();
+      store.offramp.register({
+        ...KEY,
+        transferServer: "http://anchor.example/sep24",
+        nowMs: T0,
+        lifetimeMs: 86_400_000,
+      });
+      const poller = makePoller(store, anchor, { dnsLookup: publicDns });
+      await poller.tick(T0);
+      assert.equal(anchor.calls.length, 0);
+      assert.equal(store.offramp.get(KEY)!.lastError, "ssrf_blocked");
+
+      // With the flag on and public DNS, the same tracker polls.
+      anchor.push(sep24("pending_anchor"));
+      const devPoller = makePoller(store, anchor, {
+        dnsLookup: publicDns,
+        allowHttpTransferServer: true,
+      });
+      await devPoller.tick(T0 + 1_000);
+      assert.equal(anchor.calls.length, 1);
+      assert.equal(store.offramp.get(KEY)!.status, "pending_anchor");
+      store.close();
+    }
+
+    // Redirect to the metadata address: refused, exactly one request.
+    {
+      const { store, anchor, register } = harness();
+      register();
+      anchor.push({
+        status: 302,
+        headers: { location: "http://169.254.169.254/latest/meta-data" },
+        body: {},
+      });
+      const poller = makePoller(store, anchor, { dnsLookup: publicDns });
+      await poller.tick(T0);
+      assert.equal(anchor.calls.length, 1);
+      assert.equal(store.offramp.get(KEY)!.lastError, "anchor_redirect_blocked");
+      assert.equal(store.offramp.get(KEY)!.status, "unknown");
       store.close();
     }
   });

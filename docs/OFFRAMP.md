@@ -136,6 +136,42 @@ first, in bounded batches:
   (TOCTOU) risk is the same as the webhook dispatcher's and is accepted
   on the same terms.
 
+### SSRF guard
+
+The transfer server is the one URL this API lets a caller point the
+indexer at, so it is checked in layers, at registration **and** again
+before every poll (a stored row predating the checks, or tampered with,
+still cannot redirect polling):
+
+- Scheme https only (see the `OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER` note
+  below), no embedded credentials, no query/fragment, host equal to the
+  anchor domain or a subdomain of it.
+- The anchor domain and transfer-server host must be public hostnames:
+  `localhost`, `*.localhost`, `*.local`, `*.localdomain`, `*.internal`
+  and `*.home.arpa` are rejected outright.
+- IP-literal hosts are rejected in every encoding (dotted, decimal,
+  octal, hex, shorthand, IPv6, IPv4-mapped IPv6). That covers loopback,
+  RFC 1918 private, link-local including the `169.254.169.254` cloud
+  metadata address, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, multicast and
+  reserved ranges, `::1`, `fe80::/10` and `fc00::/7` — and public
+  literals too, since a literal is never the anchor domain.
+- DNS: the hostname must resolve, and **every** resolved address must be
+  public (the webhook dispatcher's guard, `validateWebhookUrl`).
+  Registration fails closed on a private answer or an unresolvable host,
+  before anything is stored or any token vaulted; the poller re-resolves
+  before each fetch, so a name that later rebinds to a private address
+  stops being polled (`last_error: "ssrf_blocked"`).
+- Redirects are never followed: a 3xx from the anchor is a poll failure
+  (`anchor_redirect_blocked`), so a `Location` header cannot bounce the
+  poller or the user's token to an unapproved host.
+
+`OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER=1` relaxes the **scheme only** — it
+never permits private, loopback, link-local/metadata or local-hostname
+targets, at registration or at poll time. A local-dev anchor therefore
+still needs a public hostname (e.g. a tunnel) even with the flag on;
+there is deliberately no flag that points the poller at the internal
+network.
+
 ## Webhooks
 
 Transitions fan out through the existing dispatcher — same HMAC signing,
@@ -165,22 +201,56 @@ API keys enabled: `operator:admin`; the frontend proxy holds the key, end
 users never see it). Reads require `streams:read` and are documented in
 `indexer/openapi.json`.
 
+**Ownership.** Every endpoint is scoped to the caller's tenant, taken
+from the API-key principal — never from the request body. A tracker is
+readable and writable only by the tenant that registered it:
+cross-tenant get, token supply and register/revive all return the same
+404 as a missing tracker (existence is not enumerable across tenants),
+and list only ever returns the caller's own trackers. When API-key
+enforcement is off there is no principal and the caller tenant is the
+empty tenant, which owns only trackers registered the same way — so
+toggling enforcement off cannot expose or hijack a tenant-owned tracker,
+and an authenticated tenant cannot claim an unowned one. Trackers
+created before enforcement was switched on therefore become inaccessible
+under enforcement; they are not silently adopted by the first tenant to
+ask. Two further bindings are checked at registration: a supplied
+`stream_id` must name an indexed stream whose sender or recipient is the
+tracker's account (unknown stream: 404 `stream_not_found`; account not a
+party: 403 `stream_account_mismatch` — omit `stream_id` or retry once
+the stream is indexed), and a supplied SEP-10 token whose `sub` names a
+different account is refused. There is no tenant↔account binding
+elsewhere in the indexer to check against; the account-level proof
+remains the anchor verifying the SEP-10 token when the poller presents
+it, and a token is only ever vaulted after the ownership checks pass.
+
 - `POST /api/offramp/trackers` — register/revive:
   `{anchor_domain, anchor_tx_id, account, transfer_server, asset_code?,
   stream_id?, sep10_token?}`. The token goes to the in-memory vault only
   and is never echoed; the response reports `sep10_token_accepted` and its
-  expiry. 201 on create, 200 on re-register.
+  expiry. 201 on create, 200 on re-register, 404 when reviving another
+  tenant's tracker, 400 when the transfer server fails the SSRF guard.
 - `POST /api/offramp/trackers/:anchorDomain/:anchorTxId/token` —
   `{account, sep10_token}` re-supply after expiry/restart; resumes an
-  `awaiting_auth` tracker immediately.
-- `GET /api/offramp/trackers?account=&anchor_domain=&limit=` — list.
+  `awaiting_auth` tracker immediately. 404 for another tenant's tracker.
+- `GET /api/offramp/trackers?account=&anchor_domain=&limit=` — list,
+  scoped to the caller's tenant.
 - `GET /api/offramp/trackers/:anchorDomain/:anchorTxId?account=` — one
-  coherent timeline: current state plus full append-only history.
+  coherent timeline: current state plus full append-only history. 404
+  for another tenant's tracker.
 
 The frontend timeline component is
-`frontend/components/OfframpStatusTimeline.tsx` (types/labels/fetch helper
-in `frontend/lib/offramp-status.ts`). It renders stale/auth-parked/
-not-found states honestly and keeps not-applied observations visible.
+`frontend/components/OfframpStatusTimeline.tsx` (types/labels/fetch helpers
+in `frontend/lib/offramp-status.ts`). It is wired into the home page via
+`frontend/components/OfframpStatusPanel.tsx`: for the connected wallet it
+lists that account's trackers and renders each timeline, polling every
+30s while a tracker is still being polled (never for
+terminal/stale/auth-parked ones). The browser reads through same-origin
+BFF proxy routes (`frontend/app/api/offramp/trackers/...`,
+`frontend/lib/offramp-indexer-proxy.ts`) which forward to `INDEXER_URL`
+(default `http://localhost:8787`) and present `INDEXER_API_KEY`
+(`streams:read`) server-side when API keys are enabled; registration and
+token supply are not proxied. It renders stale/auth-parked/not-found
+states honestly and keeps not-applied observations visible.
 
 ## Configuration
 
@@ -194,4 +264,4 @@ not-found states honestly and keeps not-applied observations visible.
 | `OFFRAMP_MAX_CONSECUTIVE_FAILURES` | `10` | Failure cap before `stale`. |
 | `OFFRAMP_POLL_BATCH_SIZE` | `25` | Trackers per tick. |
 | `OFFRAMP_LIFETIME_DAYS` | `30` | Lifetime cap from registration. |
-| `OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER` | unset | `1` allows http transfer servers (local dev anchors only). |
+| `OFFRAMP_ALLOW_HTTP_TRANSFER_SERVER` | unset | `1` allows http transfer servers (local dev anchors only). Scheme only: private/loopback/link-local/metadata targets and local hostnames stay blocked. |
